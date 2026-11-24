@@ -17,7 +17,6 @@ sep="${reset} │ ${cyan}"
 # ===== Nerd Font icons =====
 i_folder=$' '   # nf-fa-folder
 i_branch=$' '   # nf-fa-code_branch
-i_model=$' '    # nf-fa-microchip
 
 # seconds + seconds-per-unit -> decimal with one place ("4.5")
 #   fmt_decimal <seconds> 3600  -> hours  (e.g. 16200 -> 4.5)
@@ -146,7 +145,7 @@ elif [ -n "$cwd" ]; then
 fi
 
 # Model block — model + effort + agent + context%, grouped as one unit
-mblock="${i_model} ${model}"
+mblock="${model}"
 [ -n "$effort" ] && mblock+="${mblock:+ }$effort"
 [ -n "$agent" ]  && mblock+="${mblock:+ }agent:${agent}"
 if [ -n "$used" ]; then
