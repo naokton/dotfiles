@@ -23,16 +23,22 @@
 (leaf server
   :config
   (server-mode)
-  ;; Drafts from the emacs-compose mod of Claude Code: on C-x # save without
-  ;; asking and kill the buffer, which also deletes its dedicated window.
-  (setq server-temp-file-regexp
-        (concat server-temp-file-regexp "\\|/claude-draft-[^/]*\\.md\\'"))
-  ;; Show drafts below the terminal, other buffers in the selected window.
-  (setq server-window #'pop-to-buffer-same-window)
-  (add-to-list 'display-buffer-alist
-               '("\\`claude-draft-"
-                 (display-buffer-below-selected)
-                 (dedicated . t))))
+  (defun my/server-window (buffer)
+    "Edit Claude Code drafts with `string-edit', show other buffers in the selected window.
+Drafts come from the emacs-compose mod of Claude Code, which waits until
+`server-done' kills the draft buffer."
+    (if (string-prefix-p "claude-draft-" (buffer-name buffer))
+        (string-edit nil (with-current-buffer buffer (buffer-string))
+                     (lambda (text)
+                       (with-current-buffer buffer
+                         (erase-buffer)
+                         (insert text)
+                         (save-buffer)
+                         (server-done)))
+                     :abort-callback (lambda () (with-current-buffer buffer (server-done)))
+                     :major-mode-sym #'markdown-ts-mode)
+      (pop-to-buffer-same-window buffer)))
+  (setq server-window #'my/server-window))
 
 (leaf *saving
   :setq
@@ -605,13 +611,31 @@ QUERY is a plist for `consult--buffer-query'.  It ignores
     (with-current-buffer (my/ghostel-new-in-project)
       (ghostel-send-string "claude\r")))
 
+  (defun my/ghostel-claude-running-p ()
+    "Return non-nil when Claude Code is the foreground process of this terminal."
+    (when-let* ((pid (ghostel-foreground-pid))
+                ;; Not `comm': it is the version-named binary, e.g. \"2.1.331\".
+                (args (alist-get 'args (process-attributes pid))))
+      (equal (file-name-nondirectory (car (split-string args))) "claude")))
+
   (defun my/ghostel-compose ()
-    "Edit the Claude Code prompt draft of this ghostel terminal in Emacs.
-Sends C-x C-o, which Claude Code binds to the emacs-compose mod's
-/compose command.  The command opens the draft with emacsclient."
+    "Compose text for this ghostel terminal in an Emacs buffer.
+When Claude Code runs in the terminal, send C-x C-o instead.  Claude Code
+binds it to the emacs-compose mod's /compose command, which opens the
+current prompt draft with emacsclient."
     (interactive)
-    (ghostel-send-key "x" "ctrl")
-    (ghostel-send-key "o" "ctrl"))
+    (unless (derived-mode-p 'ghostel-mode)
+      (user-error "Not in a ghostel buffer"))
+    (if (my/ghostel-claude-running-p)
+        (progn
+          (ghostel-send-key "x" "ctrl")
+          (ghostel-send-key "o" "ctrl"))
+      (let ((target (current-buffer)))
+        (string-edit nil ""
+                     (lambda (text)
+                       (with-current-buffer target
+                         (ghostel-paste-string (string-trim-right text))))
+                     :major-mode-sym #'markdown-ts-mode))))
 
   (defun my/ghostel-next-here ()
     "Show this project's next terminal in the selected window."
