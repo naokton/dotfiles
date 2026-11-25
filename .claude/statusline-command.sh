@@ -18,13 +18,15 @@ sep="${reset} │ ${cyan}"
 i_folder=$' '   # nf-fa-folder
 i_branch=$' '   # nf-fa-code_branch
 
-# seconds + seconds-per-unit -> decimal with one place ("4.5")
-#   fmt_decimal <seconds> 3600  -> hours  (e.g. 16200 -> 4.5)
-#   fmt_decimal <seconds> 86400 -> days   (e.g. 276480 -> 3.2)
-fmt_decimal() {
-    [ -z "$1" ] && return
-    local tenths=$(( $1 * 10 / $2 ))
-    echo "$(( tenths / 10 )).$(( tenths % 10 ))"
+# seconds -> hours with one decimal place (16200 -> "4.5h")
+fmt_hours() {
+    local tenths=$(( $1 * 10 / 3600 ))
+    echo "$(( tenths / 10 )).$(( tenths % 10 ))h"
+}
+
+# seconds -> days and hours (277200 -> "3d5h")
+fmt_days_hours() {
+    echo "$(( $1 / 86400 ))d$(( $1 % 86400 / 3600 ))h"
 }
 
 # percentage ramp: ramp <pct> <lo> <mid> <hi>  (hi at >=80, mid at >=50, lo below)
@@ -62,7 +64,8 @@ make_bar() {
 
 add() { [ -z "$out" ] && out+="$1" || out+="${sep}$1"; }
 
-# rate-limit text: render_rl <pct> <reset_epoch> <seconds_per_unit> <unit> [budget]
+# rate-limit text: render_rl <pct> <reset_epoch> <format_fn> [budget]
+#   format_fn: function that formats the seconds until the reset.
 #   budget: percent of the limit allowed up to the end of today. If set, the color
 #   uses the share of today's 20% (from budget - 20 to budget) that is used.
 render_rl() {
@@ -70,9 +73,9 @@ render_rl() {
     local p c t=""
     printf -v p "%.0f" "$1"
     c=$p
-    [ -n "$5" ] && c=$(( (p - $5 + 20) * 5 ))
-    [ -n "$2" ] && [ "$2" -gt "$now" ] 2>/dev/null && t=$(fmt_decimal $(( $2 - now )) "$3")
-    printf '%s' "$(ramp "$c" "$cyan" "$yellow" "$red")$(pct_block "$p") ${p}%${5:+/$5%}${cyan}${t:+ (${t}$4)}"
+    [ -n "$4" ] && c=$(( (p - $4 + 20) * 5 ))
+    [ -n "$2" ] && [ "$2" -gt "$now" ] 2>/dev/null && t=$("$3" $(( $2 - now )))
+    printf '%s' "$(ramp "$c" "$cyan" "$yellow" "$red")$(pct_block "$p") ${p}%${4:+/$4%}${cyan}${t:+ (${t})}"
 }
 
 # 7d budget: 20% for each weekday slot in the window, summed up to the current slot.
@@ -156,8 +159,8 @@ fi
 [ -n "$mblock" ] && add "$mblock"
 
 # Rate limits — 5h window + 7d window, grouped as one unit
-rlblock=$(render_rl "$rl5" "$rl5_reset" 3600 h)
-rl7_text=$(render_rl "$rl7" "$rl7_reset" 86400 d "$(weekly_budget "$rl7_reset")")
+rlblock=$(render_rl "$rl5" "$rl5_reset" fmt_hours)
+rl7_text=$(render_rl "$rl7" "$rl7_reset" fmt_days_hours "$(weekly_budget "$rl7_reset")")
 [ -n "$rl7_text" ] && rlblock+="${rlblock:+ }$rl7_text"
 [ -n "$rlblock" ] && add "$rlblock"
 
