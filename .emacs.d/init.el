@@ -621,7 +621,7 @@ QUERY is a plist for `consult--buffer-query'.  It ignores
   (defun my/ghostel-compose ()
     "Compose text for this ghostel terminal in an Emacs buffer.
 When Claude Code runs in the terminal, send C-x C-o instead.  Claude Code
-binds it to the emacs-compose mod's /compose command, which opens the
+binds it to the emacs-compose mod's /emacs-compose command, which opens the
 current prompt draft with emacsclient."
     (interactive)
     (unless (derived-mode-p 'ghostel-mode)
