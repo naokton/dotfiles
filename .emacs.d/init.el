@@ -788,6 +788,12 @@ ref: URL `https://github.com/emacs-lsp/lsp-ui/issues/681'"
   :custom
   (ediff-custom-diff-options . "-u"))
 
+(leaf ediff-util
+  :config
+  (add-hook 'ediff-before-setup-hook #'tab-bar-new-tab)
+  ;; Run after `ediff-cleanup-mess', which arranges windows in the selected tab.
+  (add-hook 'ediff-quit-hook #'tab-bar-close-tab t))
+
 (leaf magit
   :ensure t
   :custom
@@ -795,6 +801,11 @@ ref: URL `https://github.com/emacs-lsp/lsp-ui/issues/681'"
   (magit-buffer-name-format . "*%x%M%v: %t%x") ; prefix with "*" for buffer filtering by consult
   (magit-display-buffer-function . 'magit-display-buffer-fullcolumn-most-v1)
   (magit-format-file-function . 'magit-format-file-nerd-icons))
+
+(leaf magit-ediff
+  :custom
+  ;; Ediff started from Magit does not run the global `ediff-quit-hook'.
+  (magit-ediff-quit-hook . '(tab-bar-close-tab)))
 
 (leaf recentf
   :custom
