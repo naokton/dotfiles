@@ -1437,6 +1437,7 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
 (leaf center-margin
   :bind
   (:window-prefix-map
+   ("c" . center-margin-mode)
    ("{" . center-margin-narrow)
    ("}" . center-margin-widen))
   :custom
