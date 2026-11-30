@@ -238,6 +238,10 @@ this command instead of setting it globally."
   (tab-bar-auto-width-max . nil)
   ;; Add menu button and remove separater.
   (tab-bar-format . '(tab-bar-format-menu-bar tab-bar-format-tabs))
+  :custom-face
+  (tab-bar . '((t (:box (:line-width 1)))))
+  (tab-bar-tab . '((t (:box (:line-width 1)))))
+  (tab-bar-tab-inactive . '((t (:box (:line-width 1 :color "black") :background "#dfdfdf"))))
   :config
   (tab-bar-mode)
   (defun my/project-name-or-default ()
