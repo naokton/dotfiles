@@ -1459,6 +1459,7 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
 
 (leaf doom-modeline
   :ensure t
+  :require t
   ;; Initial setup: M-x nerd-icons-install-fonts
   :custom
   (doom-modeline-vcs-max-length . 24)
