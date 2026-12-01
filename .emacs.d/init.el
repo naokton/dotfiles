@@ -488,6 +488,8 @@ QUERY is a plist for `consult--buffer-query'.  It ignores
   (isearch-mode-end-hook . skk-isearch-mode-cleanup)
   :setq
   (default-input-method . "japanese-skk")
+  ;; doom-modeline replaces `mode-line-format', so show the SKK mode in its `skk' segment instead.
+  (skk-status-indicator . 'minor-mode)
   (skk-use-act . t)
   (skk-kakutei-when-unique-candidate . t)
   (skk-extra-jisyo-file-list
@@ -1475,4 +1477,9 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
       (format " %s " (doom-modeline-icon 'mdicon "nf-md-fullscreen" "⛶" "Z"
                                          :face 'doom-modeline-info))))
   (doom-modeline-add-segment 'zoom-state 'window-state)
+  (doom-modeline-def-segment skk
+    "Show the SKK input mode, such as --かな:."
+    (when (bound-and-true-p skk-mode)
+      skk-modeline-input-mode))
+  (doom-modeline-add-segment 'skk 'input-method :before)
   (doom-modeline-mode 1))
