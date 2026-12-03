@@ -1264,7 +1264,34 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
    ("z" . my/toggle-window-zoom))
   :custom
   (split-window-preferred-direction . 'horizontal)
+  (window-combination-resize . t)
+  (display-buffer-base-action
+   . '((display-buffer-reuse-window my/display-buffer-in-other-column)))
   :init
+  (defun my/display-buffer-in-other-column (buffer alist)
+    "Display BUFFER in the column that the selected window is not in.
+With one column, add a new column on the right.  With two columns, add
+a window at the bottom of the other column.  When that column already
+has 4 windows, reuse its least recently used window.  With three or
+more columns, return nil."
+    (let* ((main (window-main-window))
+           (left (window-left-child main)))
+      (cond
+       ((not left)
+        (window--display-buffer
+         buffer (split-window-no-error main nil 'right) 'window alist))
+       ((= (window-child-count main) 2)
+        (let* ((right (window-next-sibling left))
+               (column (if (< (window-left-column) (window-left-column right)) right left))
+               windows)
+          ;; Push reverses the walk, so the bottom window comes first.
+          (walk-window-subtree (lambda (w) (push w windows)) column)
+          (if (< (length windows) 4)
+              (window--display-buffer
+               buffer (split-window-no-error (car windows) nil 'below) 'window alist)
+            (when-let* ((lru (car (sort (seq-remove #'window-dedicated-p windows)
+                                        :key #'window-use-time))))
+              (window--display-buffer buffer lru 'reuse alist))))))))
   (defun my/split-window-below-and-select ()
     (interactive)
     (select-window (split-window-below))
