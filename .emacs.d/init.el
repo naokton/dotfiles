@@ -562,6 +562,9 @@ QUERY is a plist for `consult--buffer-query'.  It ignores
   ;; Stay copy-mode on M-w. C-w exit copy mode.
   (:ghostel-readonly-mode-map
    ("M-w" . kill-ring-save))
+  (:ghostel-link-map
+   ("<mouse-3>" . my/ghostel-open-link-in-other-window)
+   ("s-<mouse-1>" . my/ghostel-open-link-in-tab))
   :custom
   ;; remove C-u and C-h, add f1
   (ghostel-keymap-exceptions . '("C-c" "C-x" "M-x" "M-:" "C-\\" "<f1>"))
@@ -578,6 +581,20 @@ QUERY is a plist for `consult--buffer-query'.  It ignores
     `(let ((display-buffer-overriding-action
             '(display-buffer-same-window (inhibit-same-window . nil))))
        ,@body))
+
+  (defun my/ghostel-open-link-in-other-window (event)
+    "Open the link at EVENT in an existing window other than the selected one.
+Split a window only when no other window exists."
+    (interactive "e")
+    (let ((display-buffer-overriding-action
+           '((display-buffer-reuse-window display-buffer-use-some-window))))
+      (ghostel-open-link-at-click event)))
+  (defun my/ghostel-open-link-in-tab (event)
+    "Open the link at EVENT in the tab that shows its buffer, or in a new tab."
+    (interactive "e")
+    (let ((display-buffer-overriding-action
+           '(display-buffer-in-tab (reusable-frames . t))))
+      (ghostel-open-link-at-click event)))
 
   (defun my/ghostel-new-here ()
     (interactive)
