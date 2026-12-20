@@ -52,6 +52,7 @@ main() {
         ".vimrc"
         ".zshrc"
         ".claude/statusline-command.sh"
+        ".claude/skills/emacs-compose"
         ".npmrc"
     )
 

@@ -1,0 +1,1 @@
+{ "name": "emacs-compose", "version": "0.1.0", "description": "Edit the prompt draft in Emacs via emacsclient while Claude Code stays on screen" }
