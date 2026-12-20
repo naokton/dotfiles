@@ -28,15 +28,17 @@
 Drafts come from the emacs-compose mod of Claude Code, which waits until
 `server-done' kills the draft buffer."
     (if (string-prefix-p "claude-draft-" (buffer-name buffer))
-        (string-edit nil (with-current-buffer buffer (buffer-string))
-                     (lambda (text)
-                       (with-current-buffer buffer
-                         (erase-buffer)
-                         (insert text)
-                         (save-buffer)
-                         (server-done)))
-                     :abort-callback (lambda () (with-current-buffer buffer (server-done)))
-                     :major-mode-sym #'markdown-ts-mode)
+        (let ((pos (with-current-buffer buffer (point))))
+          (string-edit nil (with-current-buffer buffer (buffer-string))
+                       (lambda (text)
+                         (with-current-buffer buffer
+                           (erase-buffer)
+                           (insert text)
+                           (save-buffer)
+                           (server-done)))
+                       :abort-callback (lambda () (with-current-buffer buffer (server-done)))
+                       :major-mode-sym #'markdown-ts-mode)
+          (set-window-point nil pos))
       (pop-to-buffer-same-window buffer)))
   (setq server-window #'my/server-window))
 
