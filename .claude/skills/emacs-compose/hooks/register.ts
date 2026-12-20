@@ -20,18 +20,13 @@ export const register: Register = on => {
     const { CLAUDE_PLUGIN_DATA: data } = await $.process.hookEnv()
     const file = `${data}/claude-draft-${await $.session.id()}.md`
 
-    const argv = ['emacsclient', file]
     if (!(await $.fs.exists(file))) {
-      const { text, cursor } = await $.prompt.read()
-      await $.fs.write(file, text)
-      // emacsclient's +LINE:COLUMN is 1-based on both.
-      const before = text.slice(0, cursor).split('\n')
-      argv.splice(1, 0, `+${before.length}:${(before.at(-1) ?? '').length + 1}`)
+      await $.fs.write(file, (await $.prompt.read()).text)
     }
 
     void (async () => {
       try {
-        const child = $.process.spawn({ argv })
+        const child = $.process.spawn({ argv: ['emacsclient', file] })
         let stderr = ''
         for await (const { stream, text } of child) {
           if (stream === 'stderr') stderr += text

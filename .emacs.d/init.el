@@ -28,7 +28,7 @@
 Drafts come from the emacs-compose mod of Claude Code, which waits until
 `server-done' kills the draft buffer."
     (if (string-prefix-p "claude-draft-" (buffer-name buffer))
-        (let ((pos (with-current-buffer buffer (point))))
+        (progn
           (string-edit nil (with-current-buffer buffer (buffer-string))
                        (lambda (text)
                          (with-current-buffer buffer
@@ -38,7 +38,8 @@ Drafts come from the emacs-compose mod of Claude Code, which waits until
                            (server-done)))
                        :abort-callback (lambda () (with-current-buffer buffer (server-done)))
                        :major-mode-sym #'markdown-ts-mode)
-          (set-window-point nil pos))
+          ;; The edit buffer holds BUFFER's text, so this is its end.
+          (set-window-point nil (1+ (buffer-size buffer))))
       (pop-to-buffer-same-window buffer)))
   (setq server-window #'my/server-window))
 
@@ -644,7 +645,7 @@ Split a window only when no other window exists."
   (defun my/ghostel-compose ()
     "Compose text for this ghostel terminal in an Emacs buffer.
 When Claude Code runs in the terminal, send C-x C-o instead.  Claude Code
-binds it to the emacs-compose mod's /emacs-compose command, which opens the
+binds it to the emacs-compose mod's /compose command, which opens the
 current prompt draft with emacsclient."
     (interactive)
     (unless (derived-mode-p 'ghostel-mode)
