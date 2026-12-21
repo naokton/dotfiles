@@ -92,15 +92,12 @@ turn's duration in the table of contents.")
   "The ghostel buffer whose Claude Code session this buffer shows.")
 (defvar-local claude-reader--session-file nil)
 (defvar-local claude-reader--session-mtime nil)
-(defvar-local claude-reader--session-id nil)
 (defvar-local claude-reader--transcript nil
   "The transcript file shown, or nil before one is found.")
 (defvar-local claude-reader--offset 0
   "Bytes of `claude-reader--transcript' already shown.")
 (defvar-local claude-reader--last-kind nil
   "Kind of the last part inserted: prompt, text, tool, event, done or nil.")
-(defvar-local claude-reader--done nil
-  "Start of the line ending the last turn, if it is the last part.")
 (defvar-local claude-reader--work-start nil
   "When the prompt that started the last work was sent, as a Lisp time.")
 (defvar-local claude-reader--working nil
@@ -165,7 +162,9 @@ names in its messages are relative to."
                               (json-parse-buffer :object-type 'alist
                                                  :null-object nil))))
                     (id (alist-get 'sessionId json))
-                    (transcript (if (equal id claude-reader--session-id)
+                    (transcript (if (and claude-reader--transcript
+                                         (equal id (file-name-base
+                                                    claude-reader--transcript)))
                                     claude-reader--transcript
                                   (claude-reader--find-transcript id))))
           (when-let* ((cwd (alist-get 'cwd json))
@@ -174,8 +173,7 @@ names in its messages are relative to."
           ;; Cache only once the transcript exists: Claude Code creates it
           ;; with the first message, after the session file.
           (setq claude-reader--session-file file
-                claude-reader--session-mtime mtime
-                claude-reader--session-id id)
+                claude-reader--session-mtime mtime)
           transcript)))))
 
 ;;; Transcript parsing
@@ -356,7 +354,7 @@ is what starts a turn other than a prompt, as a subagent's report."
 
 (defun claude-reader--pad (text width align column)
   "Return TEXT, starting at COLUMN, padded to WIDTH columns plus a space.
-ALIGN is left, right or center."
+ALIGN is left, right, center or unspecified."
   (let* ((gap (max 0 (- width (string-width text))))
          (left (pcase align
                  ('right gap)
@@ -374,7 +372,8 @@ ALIGN is left, right or center."
                                        (string-suffix-p ":" cell))
                                   'center)
                                  ((string-suffix-p ":" cell) 'right)
-                                 (t 'left)))
+                                 ((string-prefix-p ":" cell) 'left)
+                                 (t 'unspecified)))
                          (nth 1 rows)))
          (widths (make-vector (length aligns) 3)))
     (dolist (row (cons (car rows) (cddr rows)))
@@ -393,9 +392,7 @@ ALIGN is left, right or center."
             (lambda (align i)
               (let ((width (aref widths i)))
                 (prog1 (if delimiter
-                           (concat (if (eq align 'center) ":" "-")
-                                   (make-string (- width 2) ?-)
-                                   (if (memq align '(center right)) ":" "-")
+                           (concat (markdown-ts--table-make-aligner width align)
                                    " ")
                          (claude-reader--pad (or (nth i row) "") width align column))
                   (setq column (+ column width 3)))))
@@ -478,17 +475,15 @@ working directory."
 (defun claude-reader--file-destination-p (url)
   "Return non-nil if the Markdown link destination URL names a file."
   (not (or (string-prefix-p "#" url)
-           (and (string-match-p "\\`<?[a-z][a-z0-9+.-]*:" url)
-                (not (string-match-p "\\`<?file:" url))
+           (and (string-match-p "\\`[a-z][a-z0-9+.-]*:" url)
+                (not (string-match-p "\\`file:" url))
                 ;; NAME:LINE has no scheme.
-                (not (string-match-p "\\`<?[^:/]+:[0-9]+\\(?::[0-9]+\\)?>?\\'"
+                (not (string-match-p "\\`[^:/]+:[0-9]+\\(?::[0-9]+\\)?\\'"
                                      url))))))
 
 (defun claude-reader-open-link (url)
   "Open the file a Markdown link's destination URL names.
 URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
-  (when (and (string-prefix-p "<" url) (string-suffix-p ">" url))
-    (setq url (substring url 1 -1)))
   (let ((name (decode-coding-string
                (url-unhex-string
                 (replace-regexp-in-string "\\`file://\\(localhost\\)?" "" url))
@@ -515,7 +510,9 @@ Use overlays: font-lock manages the `button' text property."
     (while (re-search-forward claude-reader--file-regexp end t)
       (let ((start (match-beginning 1))
             (stop (match-end 0))
-            (name (match-string-no-properties 1)))
+            (name (match-string-no-properties 1))
+            (line (match-string-no-properties 2))
+            (col (match-string-no-properties 3)))
         (unless (or (equal (buffer-substring-no-properties
                             (max (point-min) (- start 2)) start)
                            "](")
@@ -524,15 +521,8 @@ Use overlays: font-lock manages the `button' text property."
                     (not (string-match-p "[[:alnum:]]" name))
                     (not (file-exists-p (expand-file-name name))))
           (make-button start stop
-                       'action (lambda (button)
-                                 (claude-reader--open-file
-                                  (button-get button 'claude-reader-file)
-                                  (button-get button 'claude-reader-line)
-                                  (button-get button 'claude-reader-col)
-                                  nil))
-                       'claude-reader-file name
-                       'claude-reader-line (match-string-no-properties 2)
-                       'claude-reader-col (match-string-no-properties 3)
+                       'action (lambda (_button)
+                                 (claude-reader--open-file name line col nil))
                        'face 'link
                        'follow-link t
                        'help-echo name))
@@ -543,12 +533,13 @@ Use overlays: font-lock manages the `button' text property."
 (define-advice markdown-ts--make-link-button
     (:around (make beg end url) claude-reader)
   "In a reader, open a link to a file with `claude-reader-open-link'."
-  (if (and (derived-mode-p 'claude-reader-mode)
-           (claude-reader--file-destination-p url))
-      (make-text-button beg end
-                        'action (lambda (_button) (claude-reader-open-link url))
-                        'help-echo url)
-    (funcall make beg end url)))
+  (let ((dest (markdown-ts--unbracket-destination url)))
+    (if (and (derived-mode-p 'claude-reader-mode)
+             (claude-reader--file-destination-p dest))
+        (make-text-button beg end
+                          'action (lambda (_button) (claude-reader-open-link dest))
+                          'help-echo dest)
+      (funcall make beg end url))))
 
 ;;; Rendering
 
@@ -702,18 +693,16 @@ a turn was done, whose TEXT is then its duration in milliseconds."
   ;; A turn that an event starts, as a subagent's report, goes on with the
   ;; work: the last turn's end was only a pause.  Remove its line, with
   ;; the newline before it, and time the work from its prompt still.
-  (when-let* (((eq kind 'event))
-              (done claude-reader--done)
-              (start (max (point-min) (1- done))))
-    (remove-overlays start (point-max))
-    (delete-region start (point-max))
+  (when (and (eq kind 'event) (eq claude-reader--last-kind 'done))
+    (let ((start (max (point-min) (1- (line-beginning-position 0)))))
+      (remove-overlays start (point-max))
+      (delete-region start (point-max)))
     (setq claude-reader--working t))
   (when (eq kind 'prompt)
     ;; A prompt sent while Claude works joins that work.
     (unless claude-reader--working
       (setq claude-reader--work-start (and time (date-to-time time))))
     (setq claude-reader--working t))
-  (setq claude-reader--done nil)
   ;; Consecutive tool lines form one list; any other part is its own block.
   (unless (or (bobp) (and (eq kind 'tool) (eq claude-reader--last-kind 'tool)))
     (insert "\n"))
@@ -721,10 +710,9 @@ a turn was done, whose TEXT is then its duration in milliseconds."
     (insert "* * *\n\n"))
   (let ((beg (point)))
     (pcase kind
-      ('tool (insert "- " text "\n")
-             (overlay-put (make-overlay beg (point)) 'face 'claude-reader-tool))
-      ('event (insert "↳ " text "\n")
-              (overlay-put (make-overlay beg (point)) 'face 'claude-reader-tool))
+      ((or 'tool 'event)
+       (insert (if (eq kind 'tool) "- " "↳ ") text "\n")
+       (overlay-put (make-overlay beg (point)) 'face 'claude-reader-tool))
       ('done (let* ((end (date-to-time time))
                     ;; From the prompt that started the work, or else the
                     ;; turn's own duration.
@@ -737,8 +725,7 @@ a turn was done, whose TEXT is then its duration in milliseconds."
                                duration))
                (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
                (put-text-property beg (1+ beg) 'claude-reader-done duration)
-               (setq claude-reader--done beg
-                     claude-reader--working nil)))
+               (setq claude-reader--working nil)))
       ('prompt (claude-reader--insert-prompt text images time))
       (_ (insert (claude-reader--align-tables text) "\n")
          ;; On the first character only, so each reply has its own mark.
@@ -776,7 +763,6 @@ a turn was done, whose TEXT is then its duration in milliseconds."
   (setq claude-reader--transcript transcript
         claude-reader--offset 0
         claude-reader--last-kind nil
-        claude-reader--done nil
         claude-reader--work-start nil
         claude-reader--working nil
         claude-reader--prompts nil))
@@ -785,9 +771,7 @@ a turn was done, whose TEXT is then its duration in milliseconds."
   "Follow the terminal's session and append new transcript lines."
   (when-let* ((transcript (claude-reader--current-transcript))
               ((not (equal transcript claude-reader--transcript))))
-    (claude-reader--reset transcript)
-    (dolist (win (get-buffer-window-list nil nil t))
-      (set-window-point win (point-max))))
+    (claude-reader--reset transcript))
   (when-let* ((transcript claude-reader--transcript)
               (size (file-attribute-size (file-attributes transcript))))
     ;; A file shorter than what was read was rewritten: read it again.
@@ -840,13 +824,9 @@ line height, so split pixelwise, without rounding to the frame's lines."
                     ;; terminal, not to a window above.
                     (window-combination-limit t))
                 (split-window terminal (+ chrome body) 'above t))))
-    (set-window-buffer win reader)
-    ;; So that `quit-window' deletes the window, giving the terminal its
-    ;; space.  The new window first showed the terminal: forget it, or
-    ;; `quit-window' would switch back to it, as to a previous buffer.
-    (set-window-prev-buffers win nil)
-    (display-buffer-record-window 'window win reader)
-    win))
+    ;; As a new window, so that `quit-window' deletes it, giving the
+    ;; terminal its space.
+    (window--display-buffer reader win 'window)))
 
 ;;;###autoload
 (defun claude-reader-toggle ()
