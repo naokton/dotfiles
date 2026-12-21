@@ -23,35 +23,112 @@
 (leaf server
   :config
   (server-mode)
+  ;; Drafts come from the emacs-compose mod of Claude Code, which waits until
+  ;; `server-done' kills the draft buffer, fills the prompt box with the
+  ;; draft, and then reports with `my/claude-draft-filled'.  A draft is
+  ;; edited with `string-edit' below the selected window: the terminal's, or
+  ;; a claude-reader's, which hides the terminal, and then C-c C-c also
+  ;; sends it.
+
+  (defvar my/claude-draft-sends nil
+    "Drafts to send once Claude Code has them in its prompt box.
+An alist of (NAME . READER): NAME is the draft file's name, READER the
+claude-reader it was composed in, whose terminal Enter is pressed in.")
+
+  (defvar my/claude-draft--fill-only nil
+    "Non-nil while a draft composed in a reader is finished without sending it.")
+
+  (defun my/claude-draft-session (buffer)
+    "Return the session id of BUFFER if it visits a Claude Code draft, else nil.
+The mod names a draft file claude-draft-SESSION-ID.md."
+    (when-let* ((file (buffer-file-name buffer))
+                ((string-match "\\`claude-draft-\\(.+\\)\\.md\\'"
+                               (file-name-nondirectory file))))
+      (match-string 1 (file-name-nondirectory file))))
+
+  (defun my/claude-draft--reader (draft)
+    "Return the reader in the selected window if it shows the session of DRAFT."
+    (let ((buf (window-buffer)))
+      (with-current-buffer buf
+        (and (derived-mode-p 'claude-reader-mode)
+             (equal (my/claude-draft-session draft) (claude-reader-session-id))
+             buf))))
+
+  (defun my/claude-reader-show-terminal-of (reader)
+    "Show the terminal of READER below its window, if READER is shown."
+    (when-let* ((win (get-buffer-window reader)))
+      (select-window win)
+      (with-current-buffer reader (claude-reader-show-terminal))))
+
+  (defun my/claude-draft-fill-only ()
+    "Put the draft in Claude Code's prompt box without sending it.
+Show the terminal below the reader, to press Enter there."
+    (interactive)
+    (let ((my/claude-draft--fill-only t))
+      (string-edit-done)))
+
+  (defvar-keymap my/claude-draft-send-mode-map
+    "C-c C-o" #'my/claude-draft-fill-only)
+
+  (define-minor-mode my/claude-draft-send-mode
+    "Minor mode for a draft composed in a reader, which \\[string-edit-done] sends."
+    :interactive nil
+    (setq-local header-line-format
+                (substitute-command-keys
+                 "\\<string-edit-minor-mode-map>\\[string-edit-done] sends, \\<my/claude-draft-send-mode-map>\\[my/claude-draft-fill-only] puts it in the prompt box, \\<string-edit-minor-mode-map>\\[string-edit-abort] aborts")))
+
+  (defun my/claude-draft-edit (draft)
+    "Edit the Claude Code DRAFT, a buffer, with `string-edit'.
+In a reader, \\[string-edit-done] sends it."
+    (let ((reader (my/claude-draft--reader draft))
+          (name (file-name-nondirectory (buffer-file-name draft))))
+      (string-edit nil (with-current-buffer draft (buffer-string))
+                   (lambda (text)
+                     (with-current-buffer draft
+                       (erase-buffer)
+                       (insert text)
+                       (save-buffer)
+                       (server-done))
+                     ;; The mod's report comes later, after this command.
+                     (when reader
+                       (if my/claude-draft--fill-only
+                           (my/claude-reader-show-terminal-of reader)
+                         (setf (alist-get name my/claude-draft-sends nil nil #'equal)
+                               reader))))
+                   :abort-callback (lambda () (with-current-buffer draft (server-done)))
+                   :major-mode-sym #'markdown-ts-mode)
+      ;; The edit buffer holds DRAFT's text, so this is its end.
+      (set-window-point nil (1+ (buffer-size draft)))
+      (when reader
+        (with-current-buffer (window-buffer)
+          (my/claude-draft-send-mode)))))
+
+  (defun my/claude-draft-filled (file filled refusal)
+    "Hear from the emacs-compose mod whether Claude Code took the draft FILE.
+FILLED is non-nil when its prompt box holds the draft; else REFUSAL may
+say why, as \"dialog\", and the mod keeps the draft for the next compose.
+Send a draft composed in a reader by pressing Enter in its terminal."
+    (let* ((name (file-name-nondirectory file))
+           (reader (alist-get name my/claude-draft-sends nil nil #'equal)))
+      (setf (alist-get name my/claude-draft-sends nil 'remove #'equal) nil)
+      (cond
+       ((not filled)
+        (message "Claude Code did not take the draft%s: compose again to get it back"
+                 (if (string-empty-p refusal) "" (format " (%s)" refusal)))
+        (when (buffer-live-p reader)
+          (my/claude-reader-show-terminal-of reader)))
+       ((buffer-live-p reader)
+        (with-current-buffer (with-current-buffer reader (claude-reader-terminal))
+          (ghostel-send-key "return"))))
+      nil))
+
   (defun my/server-window (buffer)
-    "Edit Claude Code drafts with `string-edit', show other buffers in the selected window.
-Drafts come from the emacs-compose mod of Claude Code, which waits until
-`server-done' kills the draft buffer.  The draft is edited in the
-selected window, the terminal's, which it gets back when editing ends."
-    (if (string-prefix-p "claude-draft-" (buffer-name buffer))
-        (progn
-          (my/string-edit-here nil (with-current-buffer buffer (buffer-string))
-                               (lambda (text)
-                                 (with-current-buffer buffer
-                                   (erase-buffer)
-                                   (insert text)
-                                   (save-buffer)
-                                   (server-done)))
-                               :abort-callback (lambda () (with-current-buffer buffer (server-done)))
-                               :major-mode-sym #'markdown-ts-mode)
-          ;; The edit buffer holds BUFFER's text, so this is its end.
-          (set-window-point nil (1+ (buffer-size buffer))))
+    "Edit a Claude Code draft BUFFER with `my/claude-draft-edit'.
+Show another BUFFER in the selected window."
+    (if (my/claude-draft-session buffer)
+        (my/claude-draft-edit buffer)
       (pop-to-buffer-same-window buffer)))
   (setq server-window #'my/server-window))
-
-(defun my/string-edit-here (&rest args)
-  "Call `string-edit' with ARGS, editing in the selected window.
-`string-edit' would split it to edit below.  Its buffer replaces the
-selected window's, and `string-edit-done' and `string-edit-abort' bring
-that buffer back."
-  (let ((display-buffer-overriding-action
-         '(display-buffer-same-window (inhibit-same-window . nil))))
-    (apply #'string-edit args)))
 
 (leaf *saving
   :setq
@@ -653,6 +730,11 @@ Split a window only when no other window exists."
                 (args (alist-get 'args (process-attributes pid))))
       (equal (file-name-nondirectory (car (split-string args))) "claude")))
 
+  (defun my/ghostel-claude-compose ()
+    "Run Claude Code's /compose in this terminal by its key, C-x C-o."
+    (ghostel-send-key "x" "ctrl")
+    (ghostel-send-key "o" "ctrl"))
+
   (defun my/ghostel-compose ()
     "Compose text for this ghostel terminal in an Emacs buffer.
 When Claude Code runs in the terminal, send C-x C-o instead.  Claude Code
@@ -662,15 +744,13 @@ current prompt draft with emacsclient."
     (unless (derived-mode-p 'ghostel-mode)
       (user-error "Not in a ghostel buffer"))
     (if (my/ghostel-claude-running-p)
-        (progn
-          (ghostel-send-key "x" "ctrl")
-          (ghostel-send-key "o" "ctrl"))
+        (my/ghostel-claude-compose)
       (let ((target (current-buffer)))
-        (my/string-edit-here nil ""
-                             (lambda (text)
-                               (with-current-buffer target
-                                 (ghostel-paste-string (string-trim-right text))))
-                             :major-mode-sym #'markdown-ts-mode))))
+        (string-edit nil ""
+                     (lambda (text)
+                       (with-current-buffer target
+                         (ghostel-paste-string (string-trim-right text))))
+                     :major-mode-sym #'markdown-ts-mode))))
 
   (defun my/ghostel-next-here ()
     "Show this project's next terminal in the selected window."
@@ -703,15 +783,18 @@ current prompt draft with emacsclient."
 
 (leaf claude-reader
   ;; In user-lisp. Shows the messages of the Claude Code session in a ghostel
-  ;; terminal in a variable-pitch window above the terminal.
+  ;; terminal in variable pitch, in the terminal's window.
   :commands claude-reader-toggle
   :config
   (defun my/claude-reader-compose ()
-    "Compose a prompt for this reader's session, as \\[my/ghostel-compose] does.
-Compose in the terminal's window."
+    "Compose a prompt for this reader's session below the reader.
+Claude Code's /compose opens the draft, as \\[my/ghostel-compose] does, and
+\\[string-edit-done] sends it; see `my/claude-draft-edit'."
     (interactive)
-    (claude-reader-select-terminal)
-    (my/ghostel-compose))
+    (with-current-buffer (claude-reader-terminal)
+      (unless (my/ghostel-claude-running-p)
+        (user-error "Claude Code is not running in this reader's terminal"))
+      (my/ghostel-claude-compose)))
   (keymap-set claude-reader-mode-map "e" #'my/claude-reader-compose))
 
 (leaf ultra-scroll

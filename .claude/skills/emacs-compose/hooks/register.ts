@@ -4,7 +4,9 @@ import type { Register } from 'claude-code'
 // plugin's data folder, opens it with emacsclient without suspending the TUI,
 // and puts the saved text back in the prompt box when the buffer is finished
 // (C-x #). The file exists exactly while a draft is out, so a second /compose
-// reopens it rather than overwriting it.
+// reopens it rather than overwriting it: a draft the box refuses, under a
+// dialog, stays out. Emacs hears of each fill, to press Enter for a draft it
+// was asked to send.
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -41,7 +43,14 @@ export const register: Register = on => {
         if (!(await $.fs.exists(file))) return
         const edited = (await $.fs.read(file)).replace(/\n+$/, '')
         await $.process.run(['rm', file])
-        await $.prompt.fill({ text: edited, mode: 'replace' })
+        const { isFilled, refusal } = await $.prompt.fill({ text: edited, mode: 'replace' })
+        if (!isFilled) {
+          await $.fs.write(file, edited)
+          $.ui.toast(`compose: the prompt box refused the draft (${refusal ?? 'unknown'}); /compose reopens it`)
+        }
+        // JSON strings read as Elisp strings.
+        const report = `(when (fboundp 'my/claude-draft-filled) (my/claude-draft-filled ${JSON.stringify(file)} ${isFilled ? 't' : 'nil'} ${JSON.stringify(refusal ?? '')}))`
+        await $.process.run(['emacsclient', '--eval', report])
       } catch (err) {
         $.ui.toast(`compose: ${String(err)}`)
       }
