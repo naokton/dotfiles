@@ -26,22 +26,32 @@
   (defun my/server-window (buffer)
     "Edit Claude Code drafts with `string-edit', show other buffers in the selected window.
 Drafts come from the emacs-compose mod of Claude Code, which waits until
-`server-done' kills the draft buffer."
+`server-done' kills the draft buffer.  The draft is edited in the
+selected window, the terminal's, which it gets back when editing ends."
     (if (string-prefix-p "claude-draft-" (buffer-name buffer))
         (progn
-          (string-edit nil (with-current-buffer buffer (buffer-string))
-                       (lambda (text)
-                         (with-current-buffer buffer
-                           (erase-buffer)
-                           (insert text)
-                           (save-buffer)
-                           (server-done)))
-                       :abort-callback (lambda () (with-current-buffer buffer (server-done)))
-                       :major-mode-sym #'markdown-ts-mode)
+          (my/string-edit-here nil (with-current-buffer buffer (buffer-string))
+                               (lambda (text)
+                                 (with-current-buffer buffer
+                                   (erase-buffer)
+                                   (insert text)
+                                   (save-buffer)
+                                   (server-done)))
+                               :abort-callback (lambda () (with-current-buffer buffer (server-done)))
+                               :major-mode-sym #'markdown-ts-mode)
           ;; The edit buffer holds BUFFER's text, so this is its end.
           (set-window-point nil (1+ (buffer-size buffer))))
       (pop-to-buffer-same-window buffer)))
   (setq server-window #'my/server-window))
+
+(defun my/string-edit-here (&rest args)
+  "Call `string-edit' with ARGS, editing in the selected window.
+`string-edit' would split it to edit below.  Its buffer replaces the
+selected window's, and `string-edit-done' and `string-edit-abort' bring
+that buffer back."
+  (let ((display-buffer-overriding-action
+         '(display-buffer-same-window (inhibit-same-window . nil))))
+    (apply #'string-edit args)))
 
 (leaf *saving
   :setq
@@ -655,11 +665,11 @@ current prompt draft with emacsclient."
           (ghostel-send-key "x" "ctrl")
           (ghostel-send-key "o" "ctrl"))
       (let ((target (current-buffer)))
-        (string-edit nil ""
-                     (lambda (text)
-                       (with-current-buffer target
-                         (ghostel-paste-string (string-trim-right text))))
-                     :major-mode-sym #'markdown-ts-mode))))
+        (my/string-edit-here nil ""
+                             (lambda (text)
+                               (with-current-buffer target
+                                 (ghostel-paste-string (string-trim-right text))))
+                             :major-mode-sym #'markdown-ts-mode))))
 
   (defun my/ghostel-next-here ()
     "Show this project's next terminal in the selected window."
