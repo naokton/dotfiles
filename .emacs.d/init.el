@@ -564,6 +564,7 @@ QUERY is a plist for `consult--buffer-query'.  It ignores
     "c" #'my/ghostel-claude-in-project
     "C" #'my/ghostel-claude-here
     "e" #'my/ghostel-compose
+    "r" #'claude-reader-toggle
     "b" #'my/consult-ghostel-buffer
     "B" #'my/consult-project-ghostel-buffer)
   ;; A symbol only acts as a prefix key when its function cell holds the keymap.
@@ -699,6 +700,19 @@ current prompt draft with emacsclient."
       ;; `window-parent' is nil for a frame's sole window
       (when (window-parent win)
         (delete-window win)))))
+
+(leaf claude-reader
+  ;; In user-lisp. Shows the messages of the Claude Code session in a ghostel
+  ;; terminal in a variable-pitch window above the terminal.
+  :commands claude-reader-toggle
+  :config
+  (defun my/claude-reader-compose ()
+    "Compose a prompt for this reader's session, as \\[my/ghostel-compose] does.
+Compose in the terminal's window."
+    (interactive)
+    (claude-reader-select-terminal)
+    (my/ghostel-compose))
+  (keymap-set claude-reader-mode-map "e" #'my/claude-reader-compose))
 
 (leaf ultra-scroll
   :ensure t
