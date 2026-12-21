@@ -97,7 +97,8 @@ turn's duration in the table of contents.")
 (defvar-local claude-reader--offset 0
   "Bytes of `claude-reader--transcript' already shown.")
 (defvar-local claude-reader--last-kind nil
-  "Kind of the last part inserted: prompt, text, tool, event, done or nil.")
+  "Kind of the last part inserted.
+It is prompt, text, tool, event, done, interrupted or nil.")
 (defvar-local claude-reader--work-start nil
   "When the prompt that started the last work was sent, as a Lisp time.")
 (defvar-local claude-reader--working nil
@@ -105,6 +106,8 @@ turn's duration in the table of contents.")
 (defvar-local claude-reader--prompts nil
   "The prompts in the buffer, the last first, as (START TITLE CLOCK) lists.
 TITLE is the start of the prompt's text, and CLOCK the HH:MM it was sent.")
+(defvar-local claude-reader--last-uuid nil
+  "The uuid of the last transcript entry read.")
 
 (defvar-keymap claude-reader-mode-map
   "g" #'claude-reader-refresh
@@ -217,24 +220,33 @@ A partly written last line is left for the next read."
               (concat ": " (truncate-string-to-width
                             (string-clean-whitespace detail) 100 nil nil "…"))))))
 
-(defun claude-reader--prompt (content time)
+(defun claude-reader--tool-result-p (content)
+  "Return non-nil if the user message CONTENT holds tool results."
+  (and (listp content)
+       (seq-some (lambda (b) (equal (alist-get 'type b) "tool_result"))
+                 content)))
+
+(defun claude-reader--prompt (content time human)
   "Return (prompt TEXT IMAGES TIME) for what the user sent in message CONTENT.
 IMAGES are the base64 data of the pasted images, and TIME the ISO 8601
 time it was sent.  A slash command, recorded in <command-name> and
 <command-args> tags, becomes its command line.  Return nil if the user
-sent nothing: tool results and harness messages such as
-<local-command-stdout> are not the user's."
-  (unless (and (listp content)
-               (seq-some (lambda (b) (equal (alist-get 'type b) "tool_result"))
-                         content))
+sent nothing: tool results, <system-reminder> blocks the harness attaches
+and, unless HUMAN says the user typed the message, harness messages such
+as <local-command-stdout> are not the user's."
+  (unless (claude-reader--tool-result-p content)
     (let* ((blocks (if (stringp content)
                        (list `((type . "text") (text . ,content)))
                      content))
            (text (string-trim
                   (mapconcat (lambda (b)
-                               (if (equal (alist-get 'type b) "text")
-                                   (alist-get 'text b)
-                                 ""))
+                               (let ((text (alist-get 'text b)))
+                                 (if (and (equal (alist-get 'type b) "text")
+                                          (stringp text)
+                                          (not (string-prefix-p
+                                                "<system-reminder>" text)))
+                                     text
+                                   "")))
                              blocks "\n")))
            (images (delq nil
                          (mapcar (lambda (b)
@@ -246,9 +258,10 @@ sent nothing: tool results and harness messages such as
           (setq text (string-trim
                       (concat command " "
                               (and (string-match
-                                    "<command-args>\\([^<]*\\)</command-args>" text)
+                                    "<command-args>\\(\\(?:.\\|\n\\)*?\\)</command-args>"
+                                    text)
                                    (match-string 1 text)))))))
-      (unless (or (string-prefix-p "<" text)
+      (unless (or (and (not human) (string-prefix-p "<" text))
                   (and (string-empty-p text) (null images)))
         (list 'prompt text images time)))))
 
@@ -256,7 +269,9 @@ sent nothing: tool results and harness messages such as
   "Return the parts of transcript ENTRY to show, as (KIND TEXT) lists.
 A prompt's list also has its IMAGES and TIME, the ISO 8601 time the user
 sent it, and a turn's end its TIME: (done MILLISECONDS nil TIME).  An event
-is what starts a turn other than a prompt, as a subagent's report."
+is what starts a turn other than a prompt, as a subagent's report, with
+its TIME too.  An interrupt, (interrupted nil nil TIME), ends a turn
+that the user stopped, which has no end of its own."
   (let ((content (alist-get 'content (alist-get 'message entry)))
         (time (alist-get 'timestamp entry))
         (origin (alist-get 'origin entry)))
@@ -265,27 +280,32 @@ is what starts a turn other than a prompt, as a subagent's report."
       ;; starts a turn as a prompt does.
       ("peer"
        (list (list 'event (format "Report from the %s agent"
-                                  (or (alist-get 'name origin) "")))))
+                                  (or (alist-get 'name origin) ""))
+                   nil time)))
       ("task-notification"
        (list (list 'event (if (and (stringp content)
                                    (string-match "<summary>\\([^<]*\\)</summary>"
                                                  content))
                               (match-string 1 content)
-                            "Background task update"))))
+                            "Background task update")
+                   nil time)))
       ((guard (or (alist-get 'isSidechain entry)
                   (alist-get 'isMeta entry)
                   (alist-get 'isCompactSummary entry))))
       (_
        (pcase (alist-get 'type entry)
          ("user"
-          (when-let* ((part (claude-reader--prompt content time)))
-            (list part)))
+          (when-let* ((part (claude-reader--prompt
+                             content time (equal (alist-get 'kind origin) "human"))))
+            (list (if (string-prefix-p "[Request interrupted by user" (nth 1 part))
+                      (list 'interrupted nil nil time)
+                    part))))
          ;; A message the user sent while Claude was working.
          ("attachment"
           (let ((attachment (alist-get 'attachment entry)))
             (when-let* (((equal (alist-get 'type attachment) "queued_command"))
                         (part (claude-reader--prompt (alist-get 'prompt attachment)
-                                                     time)))
+                                                     time nil)))
               (list part))))
          ("assistant"
           (delq nil
@@ -293,7 +313,7 @@ is what starts a turn other than a prompt, as a subagent's report."
                  (lambda (block)
                    (pcase (alist-get 'type block)
                      ("text"
-                      (let ((text (string-trim (alist-get 'text block))))
+                      (let ((text (string-trim (or (alist-get 'text block) ""))))
                         (unless (string-empty-p text) (list 'text text))))
                      ;; A progress update Claude writes while it works, which
                      ;; the TUI shows as a "summary".  Other thinking is empty.
@@ -411,32 +431,38 @@ Use overlays: font-lock manages the `display' text property."
                      `(space :align-to ,(get-text-property pos 'claude-reader-align-to)))
         (setq pos next)))))
 
-(defun claude-reader--align-tables (text)
-  "Return the Markdown TEXT with the columns of its tables aligned.
-Lines in fenced code blocks are left alone."
-  (if (not (string-search "|" text))
-      text
-    (let ((lines (split-string text "\n"))
-          (fence nil)
-          (out nil))
-      (while lines
-        (let ((line (pop lines)))
-          (cond
-           ((string-match "\\`[ \t]*\\(```\\|~~~\\)" line)
-            (let ((marker (match-string 1 line)))
-              (cond ((null fence) (setq fence marker))
-                    ((equal fence marker) (setq fence nil))))
-            (push line out))
-           ((and (null fence)
-                 (claude-reader--table-row-p line)
-                 lines
-                 (string-match-p claude-reader--delimiter-row-re (car lines)))
-            (let ((table (list (pop lines) line)))
-              (while (and lines (claude-reader--table-row-p (car lines)))
-                (push (pop lines) table))
-              (push (claude-reader--format-table (nreverse table)) out)))
-           (t (push line out)))))
-      (string-join (nreverse out) "\n"))))
+(defun claude-reader--markdown-block (text)
+  "Return the Markdown TEXT, a part of its own, ready to insert.
+Align the columns of its tables, outside fenced code blocks.  Close a
+code block left open, as in a pasted output or a cut reply: the parts
+share one document, so it would run on through every later part."
+  (let ((lines (split-string text "\n"))
+        (fence nil)
+        (out nil))
+    (while lines
+      (let ((line (pop lines)))
+        (cond
+         ;; A fence is a run of 3 or more backticks or tildes, and only a
+         ;; run of the same character at least as long, alone, closes it.
+         ((string-match "\\`[ \t]*\\(\\([`~]\\)\\2\\{2,\\}\\)\\(.*\\)" line)
+          (let ((marker (match-string 1 line)))
+            (cond ((null fence) (setq fence marker))
+                  ((and (eq (aref marker 0) (aref fence 0))
+                        (>= (length marker) (length fence))
+                        (string-blank-p (match-string 3 line)))
+                   (setq fence nil))))
+          (push line out))
+         ((and (null fence)
+               (claude-reader--table-row-p line)
+               lines
+               (string-match-p claude-reader--delimiter-row-re (car lines)))
+          (let ((table (list (pop lines) line)))
+            (while (and lines (claude-reader--table-row-p (car lines)))
+              (push (pop lines) table))
+            (push (claude-reader--format-table (nreverse table)) out)))
+         (t (push line out)))))
+    (when fence (push fence out))
+    (string-join (nreverse out) "\n")))
 
 ;;; Links
 
@@ -565,14 +591,15 @@ Use overlays: font-lock manages the `button' text property."
 (defun claude-reader--insert-prompt (text images time)
   "Insert the user's prompt TEXT, and IMAGES in place of its [Image #N] labels.
 Labels left in TEXT would be Markdown links without a target.  TIME, the
-ISO 8601 time it was sent, is shown dimmed above the prompt.  Record the
-prompt in `claude-reader--prompts'."
+ISO 8601 time it was sent, is shown dimmed above the prompt, as a
+paragraph of its own: a first line of `---' would make it a heading.
+Record the prompt in `claude-reader--prompts'."
   (let ((labels nil)
         (beg (point))
         (clock (and time (format-time-string "%H:%M" (date-to-time time)))))
     (when clock
       ;; The mark Claude Code's TUI puts before the user's messages.
-      (insert "❯ " clock "\n")
+      (insert "❯ " clock "\n\n")
       (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done))
     (setq text (string-trim
                 (replace-regexp-in-string
@@ -584,7 +611,7 @@ prompt in `claude-reader--prompts'."
     (setq labels (nreverse labels))
     (let ((text-start (point)))
       (unless (string-empty-p text)
-        (insert (claude-reader--align-tables text) "\n")
+        (insert (claude-reader--markdown-block text) "\n")
         (when images (insert "\n")))
       (claude-reader--insert-images images labels)
       (overlay-put (make-overlay text-start (point)) 'face 'claude-reader-prompt))
@@ -621,7 +648,9 @@ and marked with an arrow, so it does not pass for the prompt itself."
          (count (format " %s/%d" (if above (length above) "-")
                         (length claude-reader--prompts))))
     (if (and above (< (caar above) top))
-        (concat count (propertize (concat "  ↑ " (nth 1 (car above)))
+        ;; %-escaped: the header line reads % as a mode line construct.
+        (concat count (propertize (concat "  ↑ " (string-replace
+                                                 "%" "%%" (nth 1 (car above))))
                                   'face 'shadow))
       count)))
 
@@ -687,21 +716,22 @@ messages again."
 
 (defun claude-reader--insert-part (kind text &optional images time)
   "Insert the part TEXT of KIND at the end of the buffer.
-IMAGES are a prompt's pasted images.  TIME is when a prompt was sent or
-a turn was done, whose TEXT is then its duration in milliseconds."
+IMAGES are a prompt's pasted images.  TIME is when a prompt was sent, an
+event came or a turn ended; a done turn's TEXT is its duration in
+milliseconds."
   (goto-char (point-max))
-  ;; A turn that an event starts, as a subagent's report, goes on with the
-  ;; work: the last turn's end was only a pause.  Remove its line, with
-  ;; the newline before it, and time the work from its prompt still.
-  (when (and (eq kind 'event) (eq claude-reader--last-kind 'done))
-    (let ((start (max (point-min) (1- (line-beginning-position 0)))))
-      (remove-overlays start (point-max))
-      (delete-region start (point-max)))
-    (setq claude-reader--working t))
-  (when (eq kind 'prompt)
-    ;; A prompt sent while Claude works joins that work.
-    (unless claude-reader--working
-      (setq claude-reader--work-start (and time (date-to-time time))))
+  (when (memq kind '(prompt event))
+    (if (and (eq kind 'event) (eq claude-reader--last-kind 'done))
+        ;; A turn that an event starts, as a subagent's report, goes on
+        ;; with the work: the last turn's end was only a pause.  Remove
+        ;; its line, with the newline before it, and time the work from
+        ;; its prompt still.
+        (let ((start (max (point-min) (1- (line-beginning-position 0)))))
+          (remove-overlays start (point-max))
+          (delete-region start (point-max)))
+      ;; A prompt sent while Claude works joins that work.
+      (unless claude-reader--working
+        (setq claude-reader--work-start (and time (date-to-time time)))))
     (setq claude-reader--working t))
   ;; Consecutive tool lines form one list; any other part is its own block.
   (unless (or (bobp) (and (eq kind 'tool) (eq claude-reader--last-kind 'tool)))
@@ -713,31 +743,90 @@ a turn was done, whose TEXT is then its duration in milliseconds."
       ((or 'tool 'event)
        (insert (if (eq kind 'tool) "- " "↳ ") text "\n")
        (overlay-put (make-overlay beg (point)) 'face 'claude-reader-tool))
-      ('done (let* ((end (date-to-time time))
-                    ;; From the prompt that started the work, or else the
-                    ;; turn's own duration.
-                    (ms (if claude-reader--work-start
-                            (* 1000 (float-time (time-subtract
-                                                 end claude-reader--work-start)))
-                          text))
-                    (duration (claude-reader--format-duration ms)))
-               (insert (format "✓ %s · %s\n" (format-time-string "%H:%M" end)
-                               duration))
-               (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
-               (put-text-property beg (1+ beg) 'claude-reader-done duration)
-               (setq claude-reader--working nil)))
+      ((or 'done 'interrupted)
+       (let* ((end (if time (date-to-time time) (current-time)))
+              ;; From the prompt that started the work, or else the
+              ;; turn's own duration.
+              (ms (if (and claude-reader--working claude-reader--work-start)
+                      (* 1000 (float-time (time-subtract
+                                           end claude-reader--work-start)))
+                    text))
+              (duration (and ms (claude-reader--format-duration ms)))
+              (label (cond ((eq kind 'done) duration)
+                           (duration (concat "interrupted after " duration))
+                           (t "interrupted"))))
+         (insert (format "%s %s · %s\n" (if (eq kind 'done) "✓" "✗")
+                         (format-time-string "%H:%M" end) label))
+         (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
+         (put-text-property beg (1+ beg) 'claude-reader-done label)
+         (setq claude-reader--working nil)))
       ('prompt (claude-reader--insert-prompt text images time))
-      (_ (insert (claude-reader--align-tables text) "\n")
+      (_ (insert (claude-reader--markdown-block text) "\n")
          ;; On the first character only, so each reply has its own mark.
          (put-text-property beg (1+ beg) 'claude-reader-reply
                             (claude-reader--reply-label text))))
-    (unless (memq kind '(tool event done))
+    (unless (memq kind '(tool event done interrupted))
       (claude-reader--apply-alignment beg (point))
       (claude-reader--link-files beg (point))))
   (setq claude-reader--last-kind kind))
 
+;; The transcript is a tree: each entry names its parent.  When the user
+;; edits a prompt or rewinds, the new prompt's parent is an earlier
+;; entry, and the entries after that one stay in the file, left.
+
+(defun claude-reader--branch-parent (entry)
+  "Return the parent of transcript ENTRY if it starts a branch.
+A prompt does when its parent is not the last entry.  The results of
+parallel tool calls do not: each follows its own call.  Record ENTRY as
+the last entry."
+  (when-let* (((not (alist-get 'isSidechain entry)))
+              (uuid (alist-get 'uuid entry)))
+    (let ((parent (alist-get 'parentUuid entry))
+          (last claude-reader--last-uuid))
+      (setq claude-reader--last-uuid uuid)
+      (and parent last (not (equal parent last))
+           (equal (alist-get 'type entry) "user")
+           (not (claude-reader--tool-result-p
+                 (alist-get 'content (alist-get 'message entry))))
+           parent))))
+
+(defun claude-reader--current-entries (entries)
+  "Return ENTRIES, a transcript from its start, without the branches left.
+A prompt that starts a branch drops the entries after its parent."
+  (let ((positions (make-hash-table :test #'equal))
+        (kept nil)
+        (i 0))
+    (dolist (entry entries)
+      (when-let* ((parent (claude-reader--branch-parent entry))
+                  (pos (gethash parent positions)))
+        (while (and kept (> (caar kept) pos))
+          (pop kept)))
+      (push (cons i entry) kept)
+      (when-let* ((uuid (alist-get 'uuid entry)))
+        (puthash uuid i positions))
+      (setq i (1+ i)))
+    (mapcar #'cdr (nreverse kept))))
+
+(defun claude-reader--insert-entries (entries)
+  "Insert the parts of transcript ENTRIES.
+Skip an entry that signals an error, removing what it inserted: the
+next read starts after it."
+  (dolist (entry entries)
+    (let ((end (point-max)))
+      (condition-case err
+          (pcase-dolist (`(,kind ,text ,images ,time)
+                         (claude-reader--entry-parts entry))
+            (claude-reader--insert-part kind text images time))
+        (error
+         (let ((start (min end (point-max))))
+           (remove-overlays start (point-max))
+           (delete-region start (point-max)))
+         (message "claude-reader: skipped a transcript entry: %S" err))))))
+
 (defun claude-reader--append-new (size)
-  "Append the transcript lines written since the last read, up to byte SIZE."
+  "Append the transcript lines written since the last read, up to byte SIZE.
+When they start a branch, show the transcript again from its start,
+without the branches left."
   (pcase-let ((`(,entries . ,offset)
                (claude-reader--read-entries claude-reader--transcript
                                             claude-reader--offset size)))
@@ -746,11 +835,15 @@ a turn was done, whose TEXT is then its duration in milliseconds."
                         (lambda (win) (= (window-point win) (point-max)))
                         (get-buffer-window-list nil nil t)))
             (inhibit-read-only t))
+        (when (and (> claude-reader--offset 0)
+                   (seq-some #'claude-reader--branch-parent entries))
+          (claude-reader--reset claude-reader--transcript)
+          (setq entries (car (claude-reader--read-entries
+                              claude-reader--transcript 0 size))))
+        (when (zerop claude-reader--offset)
+          (setq entries (claude-reader--current-entries entries)))
         (save-excursion
-          (dolist (entry entries)
-            (pcase-dolist (`(,kind ,text ,images ,time)
-                           (claude-reader--entry-parts entry))
-              (claude-reader--insert-part kind text images time))))
+          (claude-reader--insert-entries entries))
         (dolist (win following)
           (set-window-point win (point-max)))))
     (setq claude-reader--offset offset)))
@@ -765,7 +858,8 @@ a turn was done, whose TEXT is then its duration in milliseconds."
         claude-reader--last-kind nil
         claude-reader--work-start nil
         claude-reader--working nil
-        claude-reader--prompts nil))
+        claude-reader--prompts nil
+        claude-reader--last-uuid nil))
 
 (defun claude-reader--update ()
   "Follow the terminal's session and append new transcript lines."
