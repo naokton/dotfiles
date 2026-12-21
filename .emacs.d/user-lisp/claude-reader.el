@@ -580,7 +580,8 @@ prompt in `claude-reader--prompts'."
         (beg (point))
         (clock (and time (format-time-string "%H:%M" (date-to-time time)))))
     (when clock
-      (insert clock "\n")
+      ;; The mark Claude Code's TUI puts before the user's messages.
+      (insert "❯ " clock "\n")
       (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done))
     (setq text (string-trim
                 (replace-regexp-in-string
