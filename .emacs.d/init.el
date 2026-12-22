@@ -1354,6 +1354,9 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
                   (lambda (prefix)
                     (and prefix (propertize prefix 'face 'fixed-pitch)))
                   '((name . my/fixed-pitch-prefix)))
+    ;; The default also takes the ** of bold text, the # of a heading and
+    ;; the pipes of a table row for a prefix.
+    (setq-local adaptive-fill-regexp "[ \t>]*")
     (visual-line-mode 1)
     ;; Wrap Japanese text between characters, not only at spaces.
     ;; kinsoku keeps characters such as 。 off the start of a line.

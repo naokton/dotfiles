@@ -16,7 +16,6 @@
 (require 'cl-lib)
 (require 'ert)
 (require 'claude-reader)
-(require 'visual-wrap)
 
 ;;; Transcript entries
 
@@ -183,14 +182,12 @@
       (should (equal (claude-reader-test--text) wide)))))
 
 (ert-deftest claude-reader-test-table-wrapped-is-one-table ()
-  "A wrapped table has one header, and its rows no prefix to indent by."
+  "The blank rows of a wrapped table do not end it."
   (claude-reader-test--with-reader ()
     (setq claude-reader--width 30)
-    (visual-wrap-prefix-mode 1)
     (claude-reader-test--add
      (claude-reader-test--reply
       "a1" nil "| a | b |\n|-|-|\n| x | one two three four five six |\n| y | z |"))
-    (jit-lock-fontify-now)
     (goto-char (point-min))
     (let ((headers 0)
           (rows 0))
@@ -199,7 +196,6 @@
         (when (memq 'markdown-ts-table-header
                     (ensure-list (get-text-property (+ (point) 2) 'face)))
           (setq headers (1+ headers)))
-        (should-not (get-text-property (point) 'wrap-prefix))
         (forward-line 1))
       (should (> rows 4))
       (should (= headers 1)))))

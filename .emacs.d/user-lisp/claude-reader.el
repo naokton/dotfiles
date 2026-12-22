@@ -145,10 +145,6 @@ HH:MM it was sent.")
   ;; Redisplay evaluates it with the window selected, so point is the window's.
   (setq-local header-line-format '(:eval (claude-reader--header-line)))
   (setq-local imenu-create-index-function #'claude-reader--imenu-index)
-  ;; In a table row whose first cells are empty, as when it is wrapped, the
-  ;; pipes are no prefix to indent the rest by, as `visual-wrap-prefix-mode'
-  ;; does.
-  (setq-local adaptive-fill-regexp (string-replace "|" "" adaptive-fill-regexp))
   ;; After `center-margin-mode', which sets the margins there.
   (add-hook 'window-size-change-functions #'claude-reader--wrap-tables 90 t))
 
