@@ -1,0 +1,315 @@
+;;; claude-reader-test.el --- Tests for claude-reader -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Each test writes a synthetic transcript and checks what the reader shows.
+;; They need the markdown and markdown-inline grammars.  From the
+;; repository's root, with the Emacs binary, not emacsclient:
+;;
+;;   emacs -Q --batch -L .emacs.d/user-lisp \
+;;     -l .emacs.d/test/claude-reader-test.el -f ert-run-tests-batch-and-exit
+;;
+;; This file is not in user-lisp, whose files Emacs loads at startup.
+
+;;; Code:
+
+(require 'ert)
+(require 'claude-reader)
+
+;;; Transcript entries
+
+(defun claude-reader-test--entry (type uuid parent time &rest fields)
+  "Return a transcript line of TYPE with UUID, PARENT, TIME (HH:MM:SS) and FIELDS."
+  (concat (json-serialize
+           `((type . ,type) (uuid . ,uuid) (parentUuid . ,(or parent :null))
+             (timestamp . ,(format "2026-01-01T%s.000Z" (or time "10:00:00")))
+             ,@fields))
+          "\n"))
+
+(defun claude-reader-test--prompt (uuid parent text &optional time)
+  "Return a prompt TEXT that the user typed."
+  (claude-reader-test--entry "user" uuid parent time
+                             '(origin . ((kind . "human")))
+                             `(message . ((content . ,text)))))
+
+(defun claude-reader-test--command (uuid parent name &optional time)
+  "Return the slash command NAME, which Claude Code runs itself."
+  (claude-reader-test--entry
+   "user" uuid parent time
+   `(message . ((content . ,(format "<command-name>%s</command-name>" name))))))
+
+(defun claude-reader-test--queued (uuid parent text &optional time mode)
+  "Return TEXT queued while Claude worked, with the commandMode MODE."
+  (claude-reader-test--entry
+   "attachment" uuid parent time
+   `(attachment . ((type . "queued_command") (commandMode . ,(or mode "prompt"))
+                   (prompt . ,text)))))
+
+(defun claude-reader-test--event (uuid parent summary &optional time)
+  "Return a background task's notification with SUMMARY."
+  (claude-reader-test--entry
+   "user" uuid parent time
+   '(origin . ((kind . "task-notification")))
+   `(message . ((content . ,(format "<summary>%s</summary>" summary))))))
+
+(defun claude-reader-test--reply (uuid parent text)
+  "Return Claude's reply TEXT."
+  (claude-reader-test--entry
+   "assistant" uuid parent nil
+   `(message . ((content . [((type . "text") (text . ,text))])))))
+
+(defun claude-reader-test--tool (uuid parent description)
+  "Return a Bash tool call with DESCRIPTION."
+  (claude-reader-test--entry
+   "assistant" uuid parent nil
+   `(message . ((content . [((type . "tool_use") (name . "Bash")
+                             (input . ((description . ,description))))])))))
+
+(defun claude-reader-test--done (uuid parent time ms)
+  "Return the end, at TIME, of a turn that took MS milliseconds."
+  (claude-reader-test--entry "system" uuid parent time
+                             '(subtype . "turn_duration") `(durationMs . ,ms)))
+
+;;; Helpers
+
+(defmacro claude-reader-test--with-reader (entries &rest body)
+  "Evaluate BODY in a reader, shown in a window, of a transcript of ENTRIES."
+  (declare (indent 1) (debug t))
+  `(let ((file (make-temp-file "claude-reader-test" nil ".jsonl"))
+         (reader (generate-new-buffer "*claude-reader-test*")))
+     (unwind-protect
+         (save-window-excursion
+           (switch-to-buffer reader)
+           (claude-reader-mode)
+           (claude-reader--reset file)
+           (claude-reader-test--add ,@entries)
+           ,@body)
+       (kill-buffer reader)
+       (delete-file file))))
+
+(defun claude-reader-test--add (&rest entries)
+  "Append ENTRIES to this reader's transcript, and show them."
+  (write-region (string-join entries) nil claude-reader--transcript t 'silent)
+  (claude-reader--update)
+  (font-lock-ensure)
+  ;; jit-lock, which runs it, is off in batch mode.
+  (let ((inhibit-read-only t))
+    (save-excursion
+      (markdown-ts--fontify-bare-uri (point-min) (point-max)))))
+
+(defun claude-reader-test--text ()
+  "Return the buffer's text."
+  (buffer-substring-no-properties (point-min) (point-max)))
+
+(defun claude-reader-test--find (string)
+  "Return the position where STRING starts in the buffer."
+  (save-excursion
+    (goto-char (point-min))
+    (search-forward string)
+    (match-beginning 0)))
+
+(defun claude-reader-test--shown-p (string)
+  "Return non-nil if the buffer has STRING."
+  (string-search string (claude-reader-test--text)))
+
+(defun claude-reader-test--bold-p (string)
+  "Return non-nil if STRING is shown as Markdown bold text."
+  (memq 'markdown-ts-bold
+        (ensure-list (get-text-property (claude-reader-test--find string) 'face))))
+
+(defun claude-reader-test--ends ()
+  "Return the labels of the lines that end turns."
+  (let ((labels nil))
+    (save-excursion
+      (goto-char (point-min))
+      (while-let ((match (text-property-search-forward 'claude-reader-done)))
+        (push (substring-no-properties (prop-match-value match)) labels)))
+    (nreverse labels)))
+
+;;; Markdown blocks
+
+(ert-deftest claude-reader-test-table-aligned ()
+  "Columns are padded by width, in which a Japanese character counts as two."
+  (should (equal (substring-no-properties
+                  (claude-reader--markdown-block
+                   "x\n\n| a | b |\n|---|--:|\n| 日本 | 1 |\n\ny"))
+                 "x\n\n| a    |   b |\n| ---- | --: |\n| 日本 |   1 |\n\ny")))
+
+(ert-deftest claude-reader-test-table-in-code-untouched ()
+  (dolist (text '("```\n| a | b |\n|-|-|\n| long | c |\n```"
+                  "1. x\n\n    ```\n    | a |\n    |-|\n    ```\n\nend"))
+    (should (equal (claude-reader--markdown-block text) text))))
+
+(ert-deftest claude-reader-test-table-after-no-fence ()
+  "What only looks like a fence does not keep a table from being aligned."
+  (dolist (start '("```foo``` is code" "text\n\n    ```\n    x"))
+    (should (equal (substring-no-properties
+                    (claude-reader--markdown-block
+                     (concat start "\n\n| a | b |\n|-|-|\n| long | c |")))
+                   (concat start "\n\n| a    | b   |\n| ---- | --- |\n| long | c   |")))))
+
+(ert-deftest claude-reader-test-open-block-ends-with-its-part ()
+  "A block left open in a message does not run into the next one."
+  (dolist (text '("```\nopen" "~~~~ sh\nopen" "- item\n\n  ```\n  open"
+                  "> ```\n> open" "a\n<!-- open" "a\n\n<pre>\nopen"
+                  "a\n\n<PRE class=x>\nopen" "a\n\n<script>\nopen"
+                  "a\n\n<?php open" "a\n\n<div>\nopen"))
+    (ert-info (text :prefix "Message: ")
+      (claude-reader-test--with-reader
+          ((claude-reader-test--reply "a1" nil text)
+           (claude-reader-test--reply "a2" "a1" "next **bold**"))
+        (should (claude-reader-test--bold-p "bold"))))))
+
+(ert-deftest claude-reader-test-closed-block-untouched ()
+  (dolist (text '("```\nx\n```" "<!-- x -->\n\ny" "<pre>\nx\n</pre>" "<div>\nx"))
+    (should (equal (claude-reader--markdown-block text) text))))
+
+;;; Tool lines and links
+
+(ert-deftest claude-reader-test-tool-and-event-lines-plain ()
+  "Markup in tool and event lines shows as it is; a reply's still works."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--tool "a1" nil "glob *aa* `bb` [cc](dd) &amp; a_b")
+       (claude-reader-test--event "u1" "a1" "ran *ee* `ff`")
+       (claude-reader-test--reply "a2" "u1" "reply **gg**"))
+    (dolist (string '("glob *aa* `bb` [cc](dd) &amp; a_b" "ran *ee* `ff`"))
+      (let ((pos (claude-reader-test--find string)))
+        (dotimes (i (length string))
+          (dolist (prop '(face invisible display))
+            (should-not (get-text-property (+ pos i) prop))))))
+    (should (claude-reader-test--bold-p "gg"))))
+
+(ert-deftest claude-reader-test-bare-links ()
+  "Bare URLs open in the browser, with their exact address; mail stays mail."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--reply "a1" nil "see https://a.example/x and me@b.example ok")
+       (claude-reader-test--tool "a2" "a1" "get https://c.example/_d?e=1&f=2~g"))
+    (pcase-dolist (`(,string . ,url)
+                   '(("https://a" . "https://a.example/x")
+                     ("me@b" . "mailto:me@b.example")
+                     ("https://c" . "https://c.example/_d?e=1&f=2~g")))
+      (should (equal (get-text-property (claude-reader-test--find string) 'help-echo)
+                     url)))))
+
+(ert-deftest claude-reader-test-file-destinations ()
+  (dolist (url '("a/b.el" "b.el:12" "b.el:12:3" "file:///a/b" "b.md#head"))
+    (should (claude-reader--file-destination-p url)))
+  (dolist (url '("https://a.example" "mailto:me@b.example" "#head"))
+    (should-not (claude-reader--file-destination-p url))))
+
+;;; Prompts
+
+(ert-deftest claude-reader-test-queued-messages ()
+  "Queued messages show even if they start with <, but not the harness's."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--queued "q1" nil "<div> is open")
+       (claude-reader-test--queued "q2" "q1" "<task> hidden" nil "task-notification"))
+    (should (claude-reader-test--shown-p "<div> is open"))
+    (should-not (claude-reader-test--shown-p "hidden"))
+    (should (length= claude-reader--prompts 1))))
+
+(ert-deftest claude-reader-test-imenu ()
+  "The table of contents has each prompt and the last reply to it."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Question")
+       (claude-reader-test--reply "a1" "u1" "Working on it.")
+       (claude-reader-test--reply "a2" "a1" "It is **done**. More text.")
+       (claude-reader-test--done "d1" "a2" "10:00:30" 30000))
+    (let ((labels (mapcar #'car (claude-reader--imenu-index))))
+      (should (length= labels 2))
+      (should (string-suffix-p " Question" (nth 0 labels)))
+      (should (equal (string-trim (nth 1 labels)) "It is done. · 30s")))))
+
+;;; Branches
+
+(ert-deftest claude-reader-test-branch-replaces-rest ()
+  "An edited prompt takes the place of what followed, and windows stay."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "first")
+       (claude-reader-test--reply
+        "a1" "u1" (mapconcat (lambda (i) (format "line %d\n" i))
+                             (number-sequence 1 80) "\n"))
+       (claude-reader-test--prompt "u2" "a1" "second")
+       (claude-reader-test--reply "a2" "u2" "left"))
+    (let ((start (claude-reader-test--find "line 35"))
+          (point (claude-reader-test--find "line 40")))
+      (set-window-start nil start)
+      (set-window-point nil point)
+      (claude-reader-test--add (claude-reader-test--prompt "u3" "a1" "edited"))
+      (should (claude-reader-test--shown-p "edited"))
+      (should-not (claude-reader-test--shown-p "second"))
+      (should-not (claude-reader-test--shown-p "left"))
+      (should (equal (list (window-start) (window-point)) (list start point))))))
+
+(ert-deftest claude-reader-test-branch-from-start ()
+  "A new first prompt, which has no parent, replaces the whole conversation."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "first")
+       (claude-reader-test--reply "a1" "u1" "left"))
+    (claude-reader-test--add (claude-reader-test--prompt "u2" nil "edited"))
+    (should-not (claude-reader-test--shown-p "left"))
+    (should (length= claude-reader--prompts 1))))
+
+(ert-deftest claude-reader-test-window-at-end-follows ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "first"))
+    (set-window-point nil (point-max))
+    (claude-reader-test--add (claude-reader-test--reply "a1" "u1" "reply"))
+    (should (= (window-point) (point-max)))
+    (claude-reader-test--add (claude-reader-test--prompt "u2" "u1" "edited"))
+    (should (= (window-point) (point-max)))))
+
+(ert-deftest claude-reader-test-appended-as-read-at-once ()
+  "Lines that come one by one show as when they are read together."
+  (let ((entries (list (claude-reader-test--prompt "u1" nil "first" "10:00:00")
+                       (claude-reader-test--tool "a1" "u1" "one")
+                       (claude-reader-test--tool "a2" "a1" "two")
+                       (claude-reader-test--done "d1" "a2" "10:00:10" 10000)
+                       (claude-reader-test--event "u2" "d1" "event" "10:01:00")
+                       (claude-reader-test--reply "a3" "u2" "| a |\n|-|\n| long |")
+                       (claude-reader-test--done "d2" "a3" "10:02:00" 60000)
+                       (claude-reader-test--prompt "u3" "d1" "branch" "10:03:00")))
+        (whole nil))
+    (claude-reader-test--with-reader ((string-join entries))
+      (setq whole (claude-reader-test--text)))
+    (claude-reader-test--with-reader ()
+      (mapc #'claude-reader-test--add entries)
+      (should (equal (claude-reader-test--text) whole)))))
+
+;;; Times
+
+(ert-deftest claude-reader-test-time-ignores-local-command ()
+  "A command such as /theme starts no work, so the next prompt's time is its own."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--command "u1" nil "/theme" "10:00:00")
+       (claude-reader-test--prompt "u2" "u1" "hello" "11:00:00")
+       (claude-reader-test--done "d1" "u2" "11:00:30" 1000))
+    (should (equal (claude-reader-test--ends) '("30s")))))
+
+(ert-deftest claude-reader-test-time-of-queued-message ()
+  "A message sent while Claude works joins that work."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "work" "10:00:00")
+       (claude-reader-test--queued "q1" "u1" "more" "10:04:00")
+       (claude-reader-test--done "d1" "q1" "10:05:00" 1000))
+    (should (equal (claude-reader-test--ends) '("5m 0s")))))
+
+(ert-deftest claude-reader-test-time-goes-on-with-event ()
+  "A turn that an event starts goes on with the work, whose first end is removed."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "work" "10:00:00")
+       (claude-reader-test--done "d1" "u1" "10:01:00" 60000)
+       (claude-reader-test--event "u2" "d1" "report" "10:09:00")
+       (claude-reader-test--done "d2" "u2" "10:10:00" 60000))
+    (should (equal (claude-reader-test--ends) '("10m 0s")))))
+
+(ert-deftest claude-reader-test-interrupt-ends-work ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "work" "10:00:00")
+       (claude-reader-test--prompt "u2" "u1" "[Request interrupted by user]" "10:00:20")
+       (claude-reader-test--prompt "u3" "u2" "again" "10:30:00")
+       (claude-reader-test--done "d1" "u3" "10:30:05" 5000))
+    (should (equal (claude-reader-test--ends) '("interrupted after 20s" "5s")))))
+
+(provide 'claude-reader-test)
+;;; claude-reader-test.el ends here
