@@ -4,10 +4,13 @@ import type { Register } from 'claude-code'
 // plugin's data folder, opens it with emacsclient without suspending the TUI,
 // and puts the saved text back in the prompt box when the buffer is finished
 // (C-x #). The file exists exactly while a draft is out, so a second /compose
-// reopens it rather than overwriting it: a draft the box refuses, under a
-// dialog, stays out. Emacs hears of each fill, to press Enter for a draft it
-// was asked to send.
+// reopens it rather than overwriting it: a draft the box does not take, as
+// under a dialog, stays out. Emacs hears of each fill, to press Enter for a
+// draft it was asked to send.
 export const register: Register = on => {
+  // The draft files an emacsclient waits for, one each.
+  const waiting = new Set<string>()
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'compose',
@@ -22,9 +25,24 @@ export const register: Register = on => {
     const { CLAUDE_PLUGIN_DATA: data } = await $.process.hookEnv()
     const file = `${data}/claude-draft-${await $.session.id()}.md`
 
+    let written: string | undefined
     if (!(await $.fs.exists(file))) {
-      await $.fs.write(file, (await $.prompt.read()).text)
+      written = (await $.prompt.read()).text
+      await $.fs.write(file, written)
     }
+    // Without an edit, the file would hide a later prompt from /compose.
+    const discardUnedited = async () => {
+      if ((await $.fs.exists(file)) && (await $.fs.read(file)) === written) {
+        await $.process.run(['rm', file])
+      }
+    }
+
+    if (waiting.has(file)) {
+      // Only show the draft again: the emacsclient that waits takes it.
+      await $.process.run(['emacsclient', '-n', file])
+      return {}
+    }
+    waiting.add(file)
 
     void (async () => {
       try {
@@ -34,18 +52,12 @@ export const register: Register = on => {
           if (stream === 'stderr') stderr += text
         }
         const { code, signal } = await child.result
-        if (code !== 0) {
-          $.ui.toast(`emacsclient failed: ${stderr.trim() || signal}`)
-          return
-        }
-        // C-x # finishes every emacsclient waiting on the buffer; the first
-        // to get here takes the draft and removes the file.
-        if (!(await $.fs.exists(file))) return
+        if (code !== 0) throw new Error(`emacsclient failed: ${stderr.trim() || signal}`)
         const edited = (await $.fs.read(file)).replace(/\n+$/, '')
-        await $.process.run(['rm', file])
         const { isFilled, refusal } = await $.prompt.fill({ text: edited, mode: 'replace' })
-        if (!isFilled) {
-          await $.fs.write(file, edited)
+        if (isFilled) {
+          await $.process.run(['rm', file])
+        } else {
           $.ui.toast(`compose: the prompt box refused the draft (${refusal ?? 'unknown'}); /compose reopens it`)
         }
         // JSON strings read as Elisp strings.
@@ -53,6 +65,9 @@ export const register: Register = on => {
         await $.process.run(['emacsclient', '--eval', report])
       } catch (err) {
         $.ui.toast(`compose: ${String(err)}`)
+        await discardUnedited()
+      } finally {
+        waiting.delete(file)
       }
     })()
 

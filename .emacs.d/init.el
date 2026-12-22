@@ -35,6 +35,9 @@
 An alist of (NAME . READER): NAME is the draft file's name, READER the
 claude-reader it was composed in, whose terminal Enter is pressed in.")
 
+  (defvar-local my/claude-draft--file nil
+    "In a buffer that edits a Claude Code draft, the draft's file.")
+
   (defvar my/claude-draft--fill-only nil
     "Non-nil while a draft composed in a reader is finished without sending it.")
 
@@ -79,35 +82,62 @@ Show the terminal below the reader, to press Enter there."
 
   (defun my/claude-draft-edit (draft)
     "Edit the Claude Code DRAFT, a buffer, with `string-edit'.
-In a reader, \\[string-edit-done] sends it."
+In a reader, \\[string-edit-done] sends it.  If it is being edited already,
+show that buffer again, with its edits."
+    (let ((file (buffer-file-name draft)))
+      (if-let* ((edit (seq-find (lambda (buf)
+                                  (equal (buffer-local-value 'my/claude-draft--file buf)
+                                         file))
+                                (buffer-list))))
+          (pop-to-buffer edit '((display-buffer-reuse-window
+                                 display-buffer-below-selected)))
+        (my/claude-draft--edit-new draft file))))
+
+  (defun my/claude-draft--edit-new (draft file)
+    "Edit DRAFT, a buffer that visits FILE, in a new `string-edit' buffer."
     (let ((reader (my/claude-draft--reader draft))
-          (name (file-name-nondirectory (buffer-file-name draft))))
+          (name (file-name-nondirectory file)))
+      ;; Left by a draft whose report never came; this one may be aborted.
+      (setf (alist-get name my/claude-draft-sends nil 'remove #'equal) nil)
       (string-edit nil (with-current-buffer draft (buffer-string))
-                   (lambda (text)
-                     (with-current-buffer draft
-                       (erase-buffer)
-                       (insert text)
-                       (save-buffer)
-                       (server-done))
-                     ;; The mod's report comes later, after this command.
-                     (when reader
-                       (if my/claude-draft--fill-only
-                           (my/claude-reader-show-terminal-of reader)
-                         (setf (alist-get name my/claude-draft-sends nil nil #'equal)
-                               reader))))
-                   :abort-callback (lambda () (with-current-buffer draft (server-done)))
+                   (lambda (text) (my/claude-draft--finish file text reader))
+                   :abort-callback (lambda ()
+                                     (when-let* ((buf (find-buffer-visiting file)))
+                                       (with-current-buffer buf (server-done))))
                    :major-mode-sym #'markdown-ts-mode)
       ;; The edit buffer holds DRAFT's text, so this is its end.
       (set-window-point nil (1+ (buffer-size draft)))
-      (when reader
-        (with-current-buffer (window-buffer)
+      (with-current-buffer (window-buffer)
+        (setq my/claude-draft--file file)
+        (when reader
           (my/claude-draft-send-mode)))))
+
+  (defun my/claude-draft--finish (file text reader)
+    "Save TEXT as the draft FILE and give it back to Claude Code.
+If it was composed in READER, non-nil, also have it sent."
+    (if-let* ((draft (find-buffer-visiting file)))
+        (progn
+          (with-current-buffer draft
+            (erase-buffer)
+            (insert text)
+            (save-buffer)
+            (server-done))
+          ;; The mod's report comes later, after this command.
+          (when reader
+            (if my/claude-draft--fill-only
+                (my/claude-reader-show-terminal-of reader)
+              (setf (alist-get (file-name-nondirectory file) my/claude-draft-sends nil nil #'equal)
+                    reader))))
+      ;; The buffer dies with the emacsclient that waits for it.
+      (write-region text nil file)
+      (message "Claude Code no longer waits for the draft: compose again to get it back")))
 
   (defun my/claude-draft-filled (file filled refusal)
     "Hear from the emacs-compose mod whether Claude Code took the draft FILE.
 FILLED is non-nil when its prompt box holds the draft; else REFUSAL may
 say why, as \"dialog\", and the mod keeps the draft for the next compose.
-Send a draft composed in a reader by pressing Enter in its terminal."
+Send a draft composed in a reader by pressing Enter in its terminal, but
+not in a dialog that opened since, as for a permission: show it instead."
     (let* ((name (file-name-nondirectory file))
            (reader (alist-get name my/claude-draft-sends nil nil #'equal)))
       (setf (alist-get name my/claude-draft-sends nil 'remove #'equal) nil)
@@ -118,8 +148,13 @@ Send a draft composed in a reader by pressing Enter in its terminal."
         (when (buffer-live-p reader)
           (my/claude-reader-show-terminal-of reader)))
        ((buffer-live-p reader)
-        (with-current-buffer (with-current-buffer reader (claude-reader-terminal))
-          (ghostel-send-key "return"))))
+        (let ((terminal (with-current-buffer reader (claude-reader-terminal))))
+          (if (ghostel-status-buffer-state terminal '(blocked))
+              (progn
+                (message "Claude Code is asking something: the draft is in its prompt box, not sent")
+                (my/claude-reader-show-terminal-of reader))
+            (with-current-buffer terminal
+              (ghostel-send-key "return"))))))
       nil))
 
   (defun my/server-window (buffer)
