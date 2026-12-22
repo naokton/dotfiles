@@ -21,6 +21,7 @@
 
 ;;; Code:
 
+(require 'kinsoku)
 (require 'markdown-ts-mode)
 (require 'seq)
 (require 'subr-x)
@@ -109,7 +110,10 @@ It is prompt, text, tool, event, done, interrupted or nil.")
   "Non-nil from a prompt until the turn that ends its work.")
 (defvar-local claude-reader--prompts nil
   "The prompts in the buffer, the last first, as (START TITLE CLOCK) lists.
-TITLE is the start of the prompt's text, and CLOCK the HH:MM it was sent.")
+START is a marker, TITLE the start of the prompt's text, and CLOCK the
+HH:MM it was sent.")
+(defvar-local claude-reader--width nil
+  "The width in columns that tables are fitted in, or nil before one is known.")
 (defvar-local claude-reader--last-uuid nil
   "The uuid of the last transcript entry read.")
 
@@ -140,7 +144,13 @@ TITLE is the start of the prompt's text, and CLOCK the HH:MM it was sent.")
                       (cdr treesit-range-settings)))
   ;; Redisplay evaluates it with the window selected, so point is the window's.
   (setq-local header-line-format '(:eval (claude-reader--header-line)))
-  (setq-local imenu-create-index-function #'claude-reader--imenu-index))
+  (setq-local imenu-create-index-function #'claude-reader--imenu-index)
+  ;; In a table row whose first cells are empty, as when it is wrapped, the
+  ;; pipes are no prefix to indent the rest by, as `visual-wrap-prefix-mode'
+  ;; does.
+  (setq-local adaptive-fill-regexp (string-replace "|" "" adaptive-fill-regexp))
+  ;; After `center-margin-mode', which sets the margins there.
+  (add-hook 'window-size-change-functions #'claude-reader--wrap-tables 90 t))
 
 (defun claude-reader--buffers ()
   "Return the reader buffers."
@@ -379,6 +389,10 @@ no end of its own."
 ;; columns it counts for, as CJK fallback fonts often are.  So the padding
 ;; before each pipe is also displayed as a space stretching to the pipe's
 ;; column, which puts every pipe on the grid whatever the fonts.
+;;
+;; A table wider than the window has its cells wrapped: a row becomes
+;; several, with a blank one between rows.  The table keeps its source
+;; lines in a text property, to be wrapped again when the width changes.
 
 (defun claude-reader--split-row (line)
   "Return the trimmed cells of the table row LINE."
@@ -405,8 +419,63 @@ ALIGN is left, right, center or unspecified."
             text
             (claude-reader--space-to (- (1+ gap) left) (+ column width 1)))))
 
-(defun claude-reader--format-table (lines)
-  "Return the table LINES, whose second line is the delimiter row, aligned."
+(defun claude-reader--fit-widths (widths width)
+  "Return the column WIDTHS, the widest reduced until the table fits in WIDTH.
+No column is reduced below 8, even if the table does not fit then."
+  (let ((room (- width 1 (* 3 (length widths))))
+        (cap (apply #'max widths))
+        (fitted widths))
+    (while (and (> cap 8) (> (apply #'+ fitted) room))
+      (setq cap (1- cap)
+            fitted (mapcar (lambda (w) (min w cap)) widths)))
+    fitted))
+
+(defun claude-reader--wrap-cell (text width)
+  "Return the cell TEXT as a list of lines of at most WIDTH columns.
+Break it at spaces and between Japanese characters, or else in a word."
+  (if (<= (string-width text) width)
+      (list text)
+    (with-temp-buffer
+      (insert text)
+      (let ((fill-column width)
+            ;; Kinsoku may otherwise make a line longer than WIDTH, to keep
+            ;; a 、 off the start of the next.
+            (kinsoku-limit 1))
+        (fill-region (point-min) (point-max) nil t))
+      (goto-char (point-min))
+      (while (not (eobp))
+        (when (> (move-to-column width) width)
+          (backward-char))
+        (if (eolp) (forward-line 1) (insert "\n")))
+      (split-string (buffer-string) "\n" t "[ \t]+"))))
+
+(defun claude-reader--format-row (cells widths &optional aligns)
+  "Return the table row of CELLS, aligned, with its cells wrapped to WIDTHS.
+It is several lines if a cell is.  ALIGNS are the columns' alignments.
+The parser ends a table at a row of spaces, so an empty row gets a
+no-break space, displayed as padding too."
+  (when (seq-every-p #'string-empty-p cells)
+    (setq cells (list (propertize "\u00a0" 'claude-reader-align-to 3))
+          aligns nil))
+  (let ((wrapped (seq-mapn #'claude-reader--wrap-cell cells widths)))
+    (mapconcat
+     (lambda (n)
+       (let ((column 2))
+         (concat
+          (string-join
+           (seq-map-indexed
+            (lambda (width i)
+              (prog1 (concat "| " (claude-reader--pad (or (nth n (nth i wrapped)) "")
+                                                      width (nth i aligns) column))
+                (setq column (+ column width 3))))
+            widths))
+          "|")))
+     (number-sequence 0 (1- (apply #'max (mapcar #'length wrapped))))
+     "\n")))
+
+(defun claude-reader--format-table (lines &optional width)
+  "Return the table LINES, whose second line is the delimiter row, aligned.
+Wrap its cells if it is wider than WIDTH, when non-nil."
   (let* ((rows (mapcar #'claude-reader--split-row lines))
          (aligns (mapcar (lambda (cell)
                            (cond ((and (string-prefix-p ":" cell)
@@ -416,40 +485,40 @@ ALIGN is left, right, center or unspecified."
                                  ((string-prefix-p ":" cell) 'left)
                                  (t 'unspecified)))
                          (nth 1 rows)))
-         (widths (make-vector (length aligns) 3)))
-    (dolist (row (cons (car rows) (cddr rows)))
-      (seq-do-indexed (lambda (cell i)
-                        (when (< i (length widths))
-                          (aset widths i (max (aref widths i) (string-width cell)))))
-                      row))
-    (mapconcat
-     (lambda (row)
-       (let ((delimiter (eq row (nth 1 rows)))
-             (column 2))
-         (concat
-          "| "
-          (string-join
-           (seq-map-indexed
-            (lambda (align i)
-              (let ((width (aref widths i)))
-                (prog1 (if delimiter
-                           (concat (markdown-ts--table-make-aligner width align)
-                                   " ")
-                         (claude-reader--pad (or (nth i row) "") width align column))
-                  (setq column (+ column width 3)))))
-            aligns)
-           "| ")
-          "|")))
-     rows "\n")))
+         (widths (seq-map-indexed
+                  (lambda (_ i)
+                    (apply #'max 3 (mapcar (lambda (row)
+                                             (string-width (or (nth i row) "")))
+                                           (cons (car rows) (cddr rows)))))
+                  aligns))
+         (widths (if width (claude-reader--fit-widths widths width) widths))
+         (format-row (lambda (row) (claude-reader--format-row row widths aligns)))
+         (body (mapcar format-row (cddr rows))))
+    (propertize
+     (string-join
+      (append (list (funcall format-row (car rows))
+                    (funcall format-row (seq-mapn #'markdown-ts--table-make-aligner
+                                                  widths aligns)))
+              ;; Set the rows apart when one of them is wrapped.
+              (if (seq-some (lambda (row) (string-search "\n" row)) body)
+                  (cdr (mapcan (lambda (row)
+                                 (list (claude-reader--format-row nil widths) row))
+                               body))
+                body))
+      "\n")
+     'claude-reader-table lines)))
 
 (defun claude-reader--apply-alignment (beg end)
   "Stretch the table padding between BEG and END to its pipe's column.
 Use overlays: font-lock manages the `display' text property."
   (let ((pos beg))
     (while (setq pos (text-property-not-all pos end 'claude-reader-align-to nil))
-      (let ((next (next-single-property-change pos 'claude-reader-align-to nil end)))
-        (overlay-put (make-overlay pos next) 'display
+      (let* ((next (next-single-property-change pos 'claude-reader-align-to nil end))
+             (ov (make-overlay pos next)))
+        (overlay-put ov 'display
                      `(space :align-to ,(get-text-property pos 'claude-reader-align-to)))
+        ;; `claude-reader--wrap-tables' deletes the text.
+        (overlay-put ov 'evaporate t)
         (setq pos next)))))
 
 (defun claude-reader--block-end (block)
@@ -479,11 +548,11 @@ Use overlays: font-lock manages the `display' text property."
   (treesit-query-compile 'markdown '((pipe_table) @table))
   "Query for the tables of a message, compiled once as that takes long.")
 
-(defun claude-reader--markdown-block (text)
+(defun claude-reader--markdown-block (text &optional width)
   "Return the Markdown TEXT, a part of its own, ready to insert.
-Align the columns of its tables.  Close a code or HTML block left open,
-as in a pasted output or a cut reply: the parts share one document, so it
-would run on through every later part."
+Align the columns of its tables, and fit them in WIDTH if non-nil.  Close
+a code or HTML block left open, as in a pasted output or a cut reply: the
+parts share one document, so it would run on through every later part."
   ;; Creating a parser takes most of the time, and few messages need one.
   (if (not (string-match-p "^[ \t]*[|<]\\|```\\|~~~" text))
       text
@@ -511,7 +580,7 @@ would run on through every later part."
             (let ((lines (split-string (buffer-substring beg (point)) "\n" t)))
               (when (cdr lines)
                 (delete-region beg (point))
-                (insert (claude-reader--format-table lines) "\n"))))))
+                (insert (claude-reader--format-table lines width) "\n"))))))
       (buffer-substring (point-min) (1- (point-max))))))
 
 ;;; Links
@@ -574,33 +643,56 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
             name (substring name 0 (match-beginning 0)))))
     (claude-reader--open-file name line col heading)))
 
-(defun claude-reader--link-files (beg end)
-  "Make the names of existing files between BEG and END into buttons.
-Leave alone a Markdown link's destination, whose link text is the link.
-Use overlays: font-lock manages the `button' text property."
-  (save-excursion
-    (goto-char beg)
-    (while (re-search-forward claude-reader--file-regexp end t)
+(defun claude-reader--mark-links (text)
+  "Return TEXT with the property `claude-reader-link' on its links.
+They are names of existing files, whose value is (NAME LINE COL), and
+bare URLs in table rows, whose value is the URL.  They are found before
+their table is wrapped, which may break them.
+Leave alone a Markdown link's destination, whose link text is the link."
+  (with-temp-buffer
+    (insert text)
+    (goto-char (point-min))
+    (while (re-search-forward claude-reader--file-regexp nil t)
       (let ((start (match-beginning 1))
             (stop (match-end 0))
-            (name (match-string-no-properties 1))
-            (line (match-string-no-properties 2))
-            (col (match-string-no-properties 3)))
-        (unless (or (equal (buffer-substring-no-properties
-                            (max (point-min) (- start 2)) start)
+            (link (mapcar #'match-string-no-properties '(1 2 3))))
+        (unless (or (equal (buffer-substring (max (point-min) (- start 2)) start)
                            "](")
                     ;; The rest of a URL, as in https://host/path.
                     (eq (char-before start) ?:)
-                    (not (string-match-p "[[:alnum:]]" name))
-                    (not (file-exists-p (expand-file-name name))))
-          (make-button start stop
-                       'action (lambda (_button)
-                                 (claude-reader--open-file name line col nil))
-                       'face 'link
-                       'follow-link t
-                       'help-echo name))
+                    (not (string-match-p "[[:alnum:]]" (car link)))
+                    (not (file-exists-p (expand-file-name (car link)))))
+          (put-text-property start stop 'claude-reader-link link))
         ;; The anchor before a name may be the end of the last match.
-        (goto-char stop)))))
+        (goto-char stop)))
+    ;; `markdown-ts-mode' links the bare URLs elsewhere, which stay whole.
+    (goto-char (point-min))
+    (while (re-search-forward "^[ \t]*|" nil t)
+      (while (re-search-forward goto-address-url-regexp (pos-eol) t)
+        (put-text-property (match-beginning 0) (match-end 0)
+                           'claude-reader-link (match-string-no-properties 0)))
+      (forward-line 1))
+    (buffer-string)))
+
+(defun claude-reader--make-links (beg end)
+  "Make the links that `claude-reader--mark-links' marked into buttons.
+Do so between BEG and END.  Use overlays: font-lock manages the `button'
+text property."
+  (let ((pos beg))
+    (while (setq pos (text-property-not-all pos end 'claude-reader-link nil))
+      (let ((next (next-single-property-change pos 'claude-reader-link nil end))
+            (link (get-text-property pos 'claude-reader-link)))
+        (make-button pos next
+                     'action (lambda (_button)
+                               (pcase link
+                                 (`(,name ,line ,col)
+                                  (claude-reader--open-file name line col nil))
+                                 (url (browse-url url))))
+                     'face 'link
+                     'evaporate t
+                     'follow-link t
+                     'help-echo (if (consp link) (car link) link))
+        (setq pos next)))))
 
 ;; A Markdown link's own button calls `find-file' on its destination, and
 ;; `markdown-ts--fontify-bare-uri' puts mailto: before a bare URL too.
@@ -629,9 +721,37 @@ Also remove the mailto: before a bare URL."
   "Insert the Markdown TEXT, a part of its own, and a newline.
 Align its tables, and make the names of files in it into buttons."
   (let ((beg (point)))
-    (insert (claude-reader--markdown-block text) "\n")
+    (insert (claude-reader--markdown-block (claude-reader--mark-links text)
+                                           claude-reader--width)
+            "\n")
     (claude-reader--apply-alignment beg (point))
-    (claude-reader--link-files beg (point))))
+    (claude-reader--make-links beg (point))))
+
+(defun claude-reader--wrap-tables (window)
+  "Fit the tables of the reader in WINDOW in the width of its text.
+Do nothing if the width is the same as before.  When several windows show
+the reader, the narrowest counts."
+  (with-current-buffer (window-buffer window)
+    ;; A line as wide as the window wraps on a text terminal.
+    (let ((width (1- (apply #'min (mapcar #'window-body-width
+                                          (get-buffer-window-list nil nil t)))))
+          (inhibit-read-only t))
+      (unless (eql width claude-reader--width)
+        (setq claude-reader--width width)
+        (save-excursion
+          (goto-char (point-min))
+          (while-let ((match (text-property-search-forward 'claude-reader-table)))
+            (let* ((beg (prop-match-beginning match))
+                   (end (prop-match-end match))
+                   (table (claude-reader--format-table (prop-match-value match) width)))
+              (unless (equal table (buffer-substring-no-properties beg end))
+                ;; Keep the first character, a pipe, with the marks of its
+                ;; part, and insert first, so that markers at END stay there.
+                (goto-char (1+ beg))
+                (insert (substring table 1))
+                (delete-char (- end beg 1))
+                (claude-reader--apply-alignment beg (point))
+                (claude-reader--make-links beg (point))))))))))
 
 (defun claude-reader--insert-images (images labels)
   "Insert IMAGES, base64 data, each on its own line shown in place of LABELS."
@@ -679,7 +799,7 @@ Record the prompt in `claude-reader--prompts'."
         (when images (insert "\n")))
       (claude-reader--insert-images images labels)
       (overlay-put (make-overlay text-start (point)) 'face 'claude-reader-prompt))
-    (push (list beg
+    (push (list (copy-marker beg)
                 (truncate-string-to-width
                  (if (string-empty-p text)
                      (string-join labels " ")

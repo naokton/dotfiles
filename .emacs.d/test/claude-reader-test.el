@@ -13,8 +13,10 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'ert)
 (require 'claude-reader)
+(require 'visual-wrap)
 
 ;;; Transcript entries
 
@@ -134,6 +136,102 @@
                   (claude-reader--markdown-block
                    "x\n\n| a | b |\n|---|--:|\n| 日本 | 1 |\n\ny"))
                  "x\n\n| a    |   b |\n| ---- | --: |\n| 日本 |   1 |\n\ny")))
+
+(ert-deftest claude-reader-test-table-wrapped ()
+  "Cells wrap at spaces, between Japanese characters, or else in a word."
+  (should (equal (substring-no-properties
+                  (claude-reader--markdown-block
+                   (concat "| a | b |\n|---|---|\n"
+                           "| one two three | 日本語の、文章です |\n| x | abcdefghijkl |")
+                   25))
+                 (concat "| a         | b         |\n"
+                         "| --------- | --------- |\n"
+                         "| one two   | 日本語    |\n"
+                         "| three     | の、文章  |\n"
+                         "|           | です      |\n"
+                         "| \u00a0         |           |\n"
+                         "| x         | abcdefghi |\n"
+                         "|           | jkl       |"))))
+
+(ert-deftest claude-reader-test-table-follows-width ()
+  "Tables are wrapped again for a new width, and all else stays in place."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--reply
+        "a1" nil "| a | b |\n|-|-|\n| x | one two three four five six seven eight |")
+       (claude-reader-test--prompt "u1" "a1" "question")
+       (claude-reader-test--reply "a2" "u1" "answer"))
+    (cl-letf* ((width 100)
+               ((symbol-function 'window-body-width) (lambda (&rest _) width))
+               (wide (claude-reader-test--text)))
+      (goto-char (claude-reader-test--find "answer"))
+      (claude-reader--wrap-tables (selected-window))
+      (should (equal (claude-reader-test--text) wide))
+      (setq width 30)
+      (claude-reader--wrap-tables (selected-window))
+      (should-not (equal (claude-reader-test--text) wide))
+      (should (looking-at-p "answer"))
+      (should (get-text-property (point-min) 'claude-reader-reply))
+      (should (eq (char-after (caar claude-reader--prompts)) ?❯))
+      ;; Every overlay is still on padding, or on what it was made for.
+      (dolist (ov (overlays-in (point-min) (point-max)))
+        (when (eq (car-safe (overlay-get ov 'display)) 'space)
+          (should (string-match-p "\\`[ \u00a0]+\\'"
+                                  (buffer-substring (overlay-start ov)
+                                                    (overlay-end ov))))))
+      (setq width 100)
+      (claude-reader--wrap-tables (selected-window))
+      (should (equal (claude-reader-test--text) wide)))))
+
+(ert-deftest claude-reader-test-table-wrapped-is-one-table ()
+  "A wrapped table has one header, and its rows no prefix to indent by."
+  (claude-reader-test--with-reader ()
+    (setq claude-reader--width 30)
+    (visual-wrap-prefix-mode 1)
+    (claude-reader-test--add
+     (claude-reader-test--reply
+      "a1" nil "| a | b |\n|-|-|\n| x | one two three four five six |\n| y | z |"))
+    (jit-lock-fontify-now)
+    (goto-char (point-min))
+    (let ((headers 0)
+          (rows 0))
+      (while (looking-at-p "|")
+        (setq rows (1+ rows))
+        (when (memq 'markdown-ts-table-header
+                    (ensure-list (get-text-property (+ (point) 2) 'face)))
+          (setq headers (1+ headers)))
+        (should-not (get-text-property (point) 'wrap-prefix))
+        (forward-line 1))
+      (should (> rows 4))
+      (should (= headers 1)))))
+
+(ert-deftest claude-reader-test-table-with-empty-row ()
+  "An empty row does not end the table."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--reply "a1" nil "| a | b |\n|-|-|\n| x | y |\n| | |\n| z | w |"))
+    (should (length= (treesit-query-capture 'markdown '((pipe_table) @table)) 1))
+    (should (length= (treesit-query-capture 'markdown '((pipe_table_row) @row)) 3))))
+
+(ert-deftest claude-reader-test-table-links-wrapped ()
+  "A URL or file name broken by wrapping still opens whole, on each line."
+  (let* ((url "https://a.example/a/long/path?with=query")
+         (dir (make-temp-file "claude-reader-test-directory" t))
+         (name (expand-file-name "file.el" dir)))
+    (unwind-protect
+        (claude-reader-test--with-reader ()
+          (write-region "" nil name nil 'silent)
+          (setq claude-reader--width 30)
+          (claude-reader-test--add
+           (claude-reader-test--reply
+            "a1" nil (format "| a | b |\n|-|-|\n| u | %s |\n| f | %s:12 |" url name)))
+          (let ((targets nil))
+            (goto-char (point-min))
+            (while (re-search-forward "[a-z/.:?=0-9-]\\{4,\\}" nil t)
+              (when-let* ((button (button-at (match-beginning 0))))
+                (push (button-get button 'help-echo) targets)))
+            (should (> (seq-count (lambda (target) (equal target url)) targets) 1))
+            (should (> (seq-count (lambda (target) (equal target name)) targets) 1))
+            (should (length= (delete-dups targets) 2))))
+      (delete-directory dir t))))
 
 (ert-deftest claude-reader-test-table-in-code-untouched ()
   (dolist (text '("```\n| a | b |\n|-|-|\n| long | c |\n```"
