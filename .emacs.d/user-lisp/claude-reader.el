@@ -15,6 +15,9 @@
 ;; reader is shown, and follows the terminal to a new session after
 ;; /clear or /resume.  The reader's mode line shows the program status
 ;; Claude Code reports to the terminal, as ghostel's does.
+;;
+;; Its tests are in .emacs.d/test/claude-reader-test.el of the dotfiles
+;; repository, which says how to run them.
 
 ;;; Code:
 
