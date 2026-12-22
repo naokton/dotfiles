@@ -1311,6 +1311,22 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
   :mode "\\.md\\'"
   :custom
   (markdown-ts-unordered-list-marker . '(("⦁ " . "- ")))
+  :init
+  (defun my/markdown-visual-wrap ()
+    "Wrap at words, and indent wrapped lines to the start of the item's text."
+    ;; Match the fixed-pitch list markers and leading whitespace.
+    (add-function :filter-return (local 'adaptive-fill-function)
+                  (lambda (prefix)
+                    (and prefix (propertize prefix 'face 'fixed-pitch)))
+                  '((name . my/fixed-pitch-prefix)))
+    (visual-line-mode 1)
+    ;; Wrap Japanese text between characters, not only at spaces.
+    ;; kinsoku keeps characters such as 。 off the start of a line.
+    (require 'kinsoku)
+    (setq-local word-wrap-by-category t)
+    (visual-wrap-prefix-mode 1))
+  :hook
+  ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-visual-wrap)
   :config
   ;; Show list markers in the text color, not in gray. Use fixed-pitch so
   ;; that the space after the marker is not narrow.
