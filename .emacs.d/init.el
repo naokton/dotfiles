@@ -750,8 +750,6 @@ uv run env -0 2>/dev/null")))
   `(gc-cons-threshold . ,(* 100 1024 1024))
 
   :config
-  (add-to-list 'lsp-language-id-configuration '(docker-compose-mode . "yaml"))
-
   (defun my/deno-or-js-lsp ()
     "Configure LSP mode for Deno if deno.json or deno.jsonc exists in project root."
     (when-let* ((proj (project-current)) (root (project-root proj)))
@@ -1231,7 +1229,6 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
 (leaf *install-language-modes-without-config
   :ensure (csv-mode
            dockerfile-mode
-           docker-compose-mode
            nginx-mode
            powershell))
 
