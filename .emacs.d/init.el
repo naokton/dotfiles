@@ -327,7 +327,11 @@ this command instead of setting it globally."
 
 (leaf mouse
   :bind
-  ([mouse-2] . nil))                    ; Disable middle click
+  ([mouse-2] . nil)                     ; Disable middle click
+  ;; Do not ring the bell for clicks in the margins. A mode's own binding for
+  ;; them takes precedence.
+  ("<left-margin> <mouse-1>" . ignore)
+  ("<right-margin> <mouse-1>" . ignore))
 
 (leaf isearch
   :bind
@@ -1368,12 +1372,10 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-ignore-margin-clicks)
   :config
   (defvar-keymap my/markdown-outline-override-map
-    :doc "`outline-minor-mode-map' without folding by clicks in the margins."
+    :doc "`outline-minor-mode-map' without its bindings for clicks in the margins."
     :parent outline-minor-mode-map
-    "<left-margin> <mouse-1>" #'ignore
-    "<right-margin> <mouse-1>" #'ignore
-    "<left-margin> S-<mouse-1>" #'ignore
-    "<right-margin> S-<mouse-1>" #'ignore)
+    "<left-margin>" nil
+    "<right-margin>" nil)
   (defun my/markdown-ignore-margin-clicks ()
     "Do not fold headings with clicks in the margins."
     (setf (alist-get 'outline-minor-mode minor-mode-overriding-map-alist)
