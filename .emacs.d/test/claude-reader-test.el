@@ -258,6 +258,46 @@
   (dolist (text '("```\nx\n```" "<!-- x -->\n\ny" "<pre>\nx\n</pre>" "<div>\nx"))
     (should (equal (claude-reader--markdown-block text) text))))
 
+(ert-deftest claude-reader-test-rule-right-below-response ()
+  "No empty line shows above a prompt's rule, which is a rule after any part."
+  (dolist (last (cl-list*
+                 (claude-reader-test--tool "a1" "u1" "tool")
+                 (claude-reader-test--done "a1" "u1" "10:00:10" 10000)
+                 (mapcar (lambda (text) (claude-reader-test--reply "a1" "u1" text))
+                         '("text" "- item" "> quote" "```\ncode\n```"
+                           "| a |\n|-|\n| b |" "<div>a</div>"
+                           "<details>\n<summary>a</summary>\nb\n</details>"))))
+    (ert-info (last :prefix "Last entry: ")
+      (claude-reader-test--with-reader
+          ((claude-reader-test--prompt "u1" nil "first")
+           last
+           (claude-reader-test--prompt "u2" "a1" "second"))
+        (let ((rule (claude-reader-test--find "* * *")))
+          ;; The closing fence of a code block is hidden too.
+          (should (string-match-p
+                   "[^\n]\n\\'"
+                   (mapconcat (lambda (pos)
+                                (if (invisible-p pos) "" (string (char-after pos))))
+                              (number-sequence (point-min) (1- rule)))))
+          (should (equal (treesit-node-type (treesit-node-at rule 'markdown))
+                         "thematic_break")))))))
+
+(ert-deftest claude-reader-test-prompt-right-below-time ()
+  "No empty line shows below a prompt's time, which is still its own paragraph."
+  (dolist (text '("text" "---\ntext" "===" "| a |\n|-|\n| b |" "2. item"))
+    (ert-info (text :prefix "Prompt: ")
+      (claude-reader-test--with-reader
+          ((claude-reader-test--prompt "u1" nil text))
+        (goto-char (point-min))
+        (let ((eol (line-end-position))
+              (paragraph (treesit-parent-until
+                          (treesit-node-at (point) 'markdown) "\\`paragraph\\'")))
+          (should-not (invisible-p eol))
+          (should (invisible-p (1+ eol)))
+          (should-not (invisible-p (+ 2 eol)))
+          (should paragraph)
+          (should (<= (treesit-node-end paragraph) (1+ eol))))))))
+
 ;;; Tool lines and links
 
 (ert-deftest claude-reader-test-tool-and-event-lines-plain ()

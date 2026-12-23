@@ -768,19 +768,27 @@ the reader, the narrowest counts."
            (overlay-put ov 'keymap image-map)))))
    images))
 
+(defun claude-reader--insert-hidden-line ()
+  "Insert an empty line that ends the Markdown block above, but does not show."
+  (insert "\n")
+  ;; Not a text property, which font-lock would remove.
+  (overlay-put (make-overlay (1- (point)) (point)) 'invisible t))
+
 (defun claude-reader--insert-prompt (text images time)
   "Insert the user's prompt TEXT, and IMAGES in place of its [Image #N] labels.
 Labels left in TEXT would be Markdown links without a target.  TIME, the
 ISO 8601 time it was sent, is shown dimmed above the prompt, as a
 paragraph of its own: a first line of `---' would make it a heading.
+The empty line that this takes is hidden.
 Record the prompt in `claude-reader--prompts'."
   (let ((labels nil)
         (beg (point))
         (clock (and time (format-time-string "%H:%M" (date-to-time time)))))
     (when clock
       ;; The mark Claude Code's TUI puts before the user's messages.
-      (insert "❯ " clock "\n\n")
-      (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done))
+      (insert "❯ " clock "\n")
+      (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
+      (claude-reader--insert-hidden-line))
     (setq text (string-trim
                 (replace-regexp-in-string
                  "\\[\\(Image #[0-9]+\\)\\]"
@@ -935,10 +943,13 @@ milliseconds.  ROLE is a prompt's, as `claude-reader--entry-parts' says."
         (setq claude-reader--work-start (and time (date-to-time time)))))
     (setq claude-reader--working t))
   ;; Consecutive tool lines form one list; any other part is its own block.
-  (unless (or (bobp) (and (eq kind 'tool) (eq claude-reader--last-kind 'tool)))
-    (insert "\n"))
-  (when (and (eq kind 'prompt) (not (bobp)))
-    (insert "* * *\n\n"))
+  (cond ((bobp))
+        ((eq kind 'prompt)
+         ;; Only an empty line ends an HTML block such as <div>.
+         (claude-reader--insert-hidden-line)
+         (insert "* * *\n\n"))
+        ((not (and (eq kind 'tool) (eq claude-reader--last-kind 'tool)))
+         (insert "\n")))
   (let ((beg (point)))
     (pcase kind
       ((or 'tool 'event)
