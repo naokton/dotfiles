@@ -171,12 +171,14 @@
       (should (looking-at-p "answer"))
       (should (get-text-property (point-min) 'claude-reader-reply))
       (should (eq (char-after (caar claude-reader--prompts)) ?❯))
-      ;; Every overlay is still on padding, or on what it was made for.
-      (dolist (ov (overlays-in (point-min) (point-max)))
-        (when (eq (car-safe (overlay-get ov 'display)) 'space)
-          (should (string-match-p "\\`[ \u00a0]+\\'"
-                                  (buffer-substring (overlay-start ov)
-                                                    (overlay-end ov))))))
+      ;; Only padding is stretched, and it is after font-lock too.
+      (font-lock-ensure)
+      (let ((stretched 0))
+        (dolist (pos (number-sequence (point-min) (1- (point-max))))
+          (when (eq (car-safe (get-char-property pos 'display)) 'space)
+            (setq stretched (1+ stretched))
+            (should (memq (char-after pos) '(?\s ?\u00a0)))))
+        (should (> stretched 0)))
       (setq width 100)
       (claude-reader--wrap-tables (selected-window))
       (should (equal (claude-reader-test--text) wide)))))
