@@ -1365,7 +1365,19 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
     (visual-wrap-prefix-mode 1))
   :hook
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-visual-wrap)
+  ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-ignore-margin-clicks)
   :config
+  (defvar-keymap my/markdown-outline-override-map
+    :doc "`outline-minor-mode-map' without folding by clicks in the margins."
+    :parent outline-minor-mode-map
+    "<left-margin> <mouse-1>" #'ignore
+    "<right-margin> <mouse-1>" #'ignore
+    "<left-margin> S-<mouse-1>" #'ignore
+    "<right-margin> S-<mouse-1>" #'ignore)
+  (defun my/markdown-ignore-margin-clicks ()
+    "Do not fold headings with clicks in the margins."
+    (setf (alist-get 'outline-minor-mode minor-mode-overriding-map-alist)
+          my/markdown-outline-override-map))
   ;; Show list markers in the text color, not in gray. Use fixed-pitch so
   ;; that the space after the marker is not narrow.
   (set-face-attribute 'markdown-ts-list-marker nil :inherit 'fixed-pitch)
