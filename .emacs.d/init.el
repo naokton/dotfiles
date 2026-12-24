@@ -1354,6 +1354,7 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
   :hook
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-visual-wrap)
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-ignore-margin-clicks)
+  (markdown-ts-view-mode-hook . my/markdown-keep-point-after-clicks)
   :config
   (defvar-keymap my/markdown-outline-override-map
     :doc "`outline-minor-mode-map' without its bindings for clicks in the margins."
@@ -1367,6 +1368,18 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
   ;; Show list markers in the text color, not in gray. Use fixed-pitch so
   ;; that the space after the marker is not narrow.
   (set-face-attribute 'markdown-ts-list-marker nil :inherit 'fixed-pitch)
+  ;; Workaround for Emacs 31.1.90, which moves point over hidden text after
+  ;; each command, so C-a can end on the line above, and a click or drag, whose
+  ;; press and release are two commands, on the next character.
+  (defun my/markdown-keep-point ()
+    (when (and (memq this-command '(mouse-set-point mouse-set-region seq-home
+                                    beginning-of-visual-line back-to-indentation))
+               ;; Else point would stay inside a fold, which is an overlay.
+               (eq (get-char-property (point) 'invisible)
+                   (get-text-property (point) 'invisible)))
+      (setq disable-point-adjustment t)))
+  (defun my/markdown-keep-point-after-clicks ()
+    (add-hook 'post-command-hook #'my/markdown-keep-point nil t))
   ;; Workaround for Emacs 31.1.90. RET in a code block fails with
   ;; "number-or-marker-p, many" because ddskk advises `newline', and
   ;; `func-arity' of an advised function returns (0 . many).

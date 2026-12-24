@@ -160,16 +160,6 @@ A prompt's is its time, and a report's (AGENT-ID . TIME).")
   "Return non-nil unless NODE is in a tool or event line, which is plain text."
   (not (get-text-property (treesit-node-start node) 'claude-reader-plain)))
 
-;; Emacs moves point over hidden text after each command.  A click is two,
-;; press and release, so one from below ended a character too far.  C-a from
-;; just after hidden text ended on the line above.
-(defun claude-reader--keep-point ()
-  (when (memq this-command '(mouse-set-point beginning-of-visual-line
-                             back-to-indentation
-                             ;; C-a in init.el.
-                             seq-home))
-    (setq disable-point-adjustment t)))
-
 (define-derived-mode claude-reader-mode markdown-ts-view-mode "Claude Reader"
   "Major mode for reading a Claude Code session's messages."
   ;; The text is generated; undo would only keep copies of it.
@@ -192,7 +182,6 @@ A prompt's is its time, and a report's (AGENT-ID . TIME).")
   ;; Redisplay evaluates it with the window selected, so point is the window's.
   (setq-local header-line-format '(:eval (claude-reader--header-line)))
   (setq-local imenu-create-index-function #'claude-reader--imenu-index)
-  (add-hook 'post-command-hook #'claude-reader--keep-point nil t)
   ;; After `center-margin-mode', which sets the margins there.
   (add-hook 'window-size-change-functions #'claude-reader--wrap-tables 90 t))
 
