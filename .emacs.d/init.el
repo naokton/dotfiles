@@ -44,10 +44,11 @@ The mod names a draft file claude-draft-SESSION-ID.md."
         (match-string 1 name))))
 
   (defun my/claude-draft--target (session)
-    "Return (TERMINAL) if the selected window is a reader of SESSION, else nil."
+    "Return (TERMINAL) if the selected window shows SESSION, else nil."
     (let ((terminal (with-current-buffer (window-buffer)
-                      (when (derived-mode-p 'claude-reader-mode)
-                        (ignore-errors (claude-reader-terminal))))))
+                      (cond ((derived-mode-p 'ghostel-mode) (current-buffer))
+                            ((derived-mode-p 'claude-reader-mode)
+                             (ignore-errors (claude-reader-terminal)))))))
       (when (equal session (claude-reader-terminal-session-id terminal))
         (list terminal))))
 
