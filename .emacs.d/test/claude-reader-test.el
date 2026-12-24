@@ -127,6 +127,23 @@
         (push (substring-no-properties (prop-match-value match)) labels)))
     (nreverse labels)))
 
+;;; Sessions
+
+(ert-deftest claude-reader-test-terminal-session-id ()
+  "The session id comes from the file of the terminal's foreground process."
+  (let ((claude-reader-directory
+         (file-name-as-directory (make-temp-file "claude-reader-test" t))))
+    (unwind-protect
+        (with-temp-buffer
+          (cl-letf (((symbol-function 'ghostel-foreground-pid) (lambda () 42)))
+            (should-not (claude-reader-terminal-session-id (current-buffer)))
+            (make-directory (expand-file-name "sessions" claude-reader-directory))
+            (write-region "{\"sessionId\":\"s1\"}" nil
+                          (expand-file-name "sessions/42.json" claude-reader-directory)
+                          nil 'silent)
+            (should (equal (claude-reader-terminal-session-id (current-buffer)) "s1"))))
+      (delete-directory claude-reader-directory t))))
+
 ;;; Markdown blocks
 
 (ert-deftest claude-reader-test-table-aligned ()
