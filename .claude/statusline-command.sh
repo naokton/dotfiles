@@ -109,6 +109,7 @@ weekly_budget() {
     IFS= read -r cache_create
     IFS= read -r cwd
     IFS= read -r cost_usd
+    IFS= read -r session_id
 } < <(
     jq -r <<<"$input" '
         [ .model.display_name, .effort.level, .agent.name,
@@ -118,7 +119,7 @@ weekly_budget() {
           .context_window.current_usage.cache_read_input_tokens,
           .context_window.current_usage.cache_creation_input_tokens,
           (.workspace.current_dir // .cwd),
-          .cost.total_cost_usd
+          .cost.total_cost_usd, .session_id
         ] | map(. // "") | .[]'
 )
 
@@ -127,6 +128,23 @@ now=$(date +%s)
 # "Claude Opus 4.7 (1M context)" -> "Opus 4.7 (1M)"
 model="${model#Claude }"
 model="${model/ context/}"
+
+model_effort="${model}${effort:+${model:+ }$effort}"
+
+# ===== Save the model and effort for claude-reader.el =====
+# No other file has a change made in the model picker until the next reply.
+if [ -n "$session_id" ] && [ -n "$model" ]; then
+    reader_dir="$HOME/.cache/claude-reader"
+    reader_file="$reader_dir/$session_id"
+    saved=""
+    if [ -e "$reader_file" ]; then
+        IFS= read -r saved < "$reader_file"
+    else
+        mkdir -p "$reader_dir"
+        find "$reader_dir" -type f -mtime +30 -delete
+    fi
+    [ "$saved" = "$model_effort" ] || printf '%s\n' "$model_effort" > "$reader_file"
+fi
 
 # ===== Assemble =====
 out=""
@@ -148,8 +166,7 @@ elif [ -n "$cwd" ]; then
 fi
 
 # Model block — model + effort + agent + context%, grouped as one unit
-mblock="${model}"
-[ -n "$effort" ] && mblock+="${mblock:+ }$effort"
+mblock="$model_effort"
 [ -n "$agent" ]  && mblock+="${mblock:+ }agent:${agent}"
 if [ -n "$used" ]; then
     printf -v ctx_pct "%.0f" "$used"
