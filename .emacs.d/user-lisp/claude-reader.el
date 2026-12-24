@@ -16,6 +16,9 @@
 ;; /clear or /resume.  The reader's mode line shows the program status
 ;; Claude Code reports to the terminal, as ghostel's does.
 ;;
+;; A past session, opened from claude-reader-history.el, has no terminal
+;; until `claude-reader-show-terminal' resumes it in a new one.
+;;
 ;; A subagent's messages are in a transcript of its own, SESSION/subagents/
 ;; agent-ID.jsonl next to the session's.  A subagent that hands its report
 ;; back sends it as a message of its own, and the tool result or task
@@ -35,10 +38,13 @@
 (require 'subr-x)
 (require 'text-property-search)
 
+(declare-function ghostel "ghostel")
 (declare-function ghostel-foreground-pid "ghostel")
-(declare-function ghostel--file-uri-decode "ghostel")
-(declare-function ghostel--goto-file-location "ghostel-links")
+(declare-function ghostel-send-string "ghostel")
 (declare-function ghostel-status-mode-line "ghostel-status")
+;; A past session's links can be opened before ghostel is loaded.
+(autoload 'ghostel--file-uri-decode "ghostel")
+(autoload 'ghostel--goto-file-location "ghostel-links")
 (defvar ghostel-program-status)
 
 (defgroup claude-reader nil
@@ -111,7 +117,8 @@ turn's duration in the table of contents.")
 (defvar claude-reader--timer nil)
 
 (defvar-local claude-reader--terminal nil
-  "The ghostel buffer whose Claude Code session this buffer shows.")
+  "The ghostel buffer whose Claude Code session this buffer shows.
+It is nil for a past session that was not resumed.")
 (defvar-local claude-reader--session-id nil
   "The id of the terminal's session, as its session file names it.")
 (defvar-local claude-reader--transcript nil
@@ -213,6 +220,25 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
               ((file-exists-p file)))
     file))
 
+(defun claude-reader--session-terminal (id)
+  "Return the ghostel buffer where the session ID runs, or nil."
+  (seq-find (lambda (terminal)
+              (equal id (claude-reader-terminal-session-id terminal)))
+            (match-buffers '(major-mode . ghostel-mode))))
+
+(defun claude-reader--session-pid (id)
+  "Return the pid of a running Claude Code process with the session ID, or nil."
+  (seq-some (lambda (file)
+              (let* ((session (claude-reader--read-json file))
+                     (pid (alist-get 'pid session)))
+                (and (equal id (alist-get 'sessionId session))
+                     ;; A killed process leaves its file, and its pid is reused.
+                     (string-match-p "claude" (or (alist-get 'args (process-attributes pid))
+                                                  ""))
+                     pid)))
+            (file-expand-wildcards
+             (expand-file-name "sessions/*.json" claude-reader-directory))))
+
 (defun claude-reader--find-transcript (id)
   "Return the transcript file of the session ID."
   (car (file-expand-wildcards
@@ -273,6 +299,10 @@ relative file names in its messages are relative to."
 
 ;;; Transcript parsing
 
+(defun claude-reader--parse-entry ()
+  (json-parse-buffer :object-type 'alist :array-type 'list
+                     :null-object nil :false-object nil))
+
 (defun claude-reader--other-thread-p (entry)
   "Return non-nil if ENTRY is a subagent's, in a session's transcript."
   (and (alist-get 'isSidechain entry)
@@ -297,9 +327,7 @@ A partly written last line is left for the next read."
         (while (progn (skip-chars-forward "\n") (< (point) end))
           (let ((start (point)))
             (condition-case nil
-                (push (json-parse-buffer :object-type 'alist :array-type 'list
-                                         :null-object nil :false-object nil)
-                      entries)
+                (push (claude-reader--parse-entry) entries)
               (error (goto-char start)
                      (forward-line 1)))))
         (cons (nreverse entries) (+ offset (1- end)))))))
@@ -1553,9 +1581,27 @@ without the branches left, and keep the windows where they are."
 
 ;;; Commands
 
+(defun claude-reader--attach (terminal)
+  (setq claude-reader--terminal terminal)
+  (claude-reader--show-status)
+  terminal)
+
+(defun claude-reader--past-reader (transcript)
+  "Return the reader of the file TRANSCRIPT that has no live terminal, or nil."
+  (seq-find (lambda (buf)
+              (with-current-buffer buf
+                (and (equal transcript claude-reader--transcript)
+                     (not (buffer-live-p claude-reader--terminal)))))
+            (claude-reader--buffers)))
+
 (defun claude-reader--buffer-for (terminal)
   "Return the reader buffer of the ghostel buffer TERMINAL, creating it if needed."
   (or (claude-reader--reader terminal)
+      (when-let* ((id (claude-reader-terminal-session-id terminal))
+                  (transcript (claude-reader--find-transcript id))
+                  (reader (claude-reader--past-reader transcript)))
+        (with-current-buffer reader (claude-reader--attach terminal))
+        reader)
       (progn
         (unless (claude-reader--session-file terminal)
           (user-error "Claude Code is not running in this terminal"))
@@ -1563,9 +1609,40 @@ without the branches left, and keep the windows where they are."
                               (format "*Claude reader: %s*" (buffer-name terminal)))
           (claude-reader-mode)
           ;; After the mode: `kill-all-local-variables' would clear it.
-          (setq claude-reader--terminal terminal)
-          (claude-reader--show-status)
+          (claude-reader--attach terminal)
           (current-buffer)))))
+
+(defun claude-reader--show (reader)
+  (with-current-buffer reader (claude-reader--update))
+  (pop-to-buffer-same-window reader)
+  ;; Fit the tables in the window now: doing it later can move point.
+  (redisplay)
+  ;; At the end, the window follows new messages.
+  (goto-char (point-max))
+  (unless claude-reader--timer
+    (setq claude-reader--timer
+          (run-with-timer claude-reader-interval claude-reader-interval
+                          #'claude-reader--tick))))
+
+(defun claude-reader--transcript-buffer (transcript title directory)
+  "Return a new reader buffer, without a terminal, of the file TRANSCRIPT."
+  (with-current-buffer (generate-new-buffer (format "*Claude reader: %s*" title))
+    (claude-reader-mode)
+    (setq default-directory (if (file-directory-p directory)
+                                (file-name-as-directory directory)
+                              (expand-file-name "~/")))
+    (claude-reader--reset transcript)
+    (current-buffer)))
+
+(defun claude-reader-open-transcript (transcript title directory)
+  "Show the session of the file TRANSCRIPT, which ran in DIRECTORY, as TITLE."
+  (let ((terminal (claude-reader--session-terminal (file-name-base transcript))))
+    (claude-reader--show
+     (cond (terminal (claude-reader--buffer-for terminal))
+           ;; Not a terminal's reader: after /clear, it shows the old session
+           ;; only until the new one has a message.
+           ((claude-reader--past-reader transcript))
+           (t (claude-reader--transcript-buffer transcript title directory))))))
 
 ;;;###autoload
 (defun claude-reader-toggle ()
@@ -1577,15 +1654,20 @@ In a reader buffer, quit it."
       (quit-window)
     (unless (derived-mode-p 'ghostel-mode)
       (user-error "Not in a ghostel buffer"))
-    (let ((buf (claude-reader--buffer-for (current-buffer))))
-      (with-current-buffer buf (claude-reader--update))
-      (pop-to-buffer-same-window buf)
-      ;; Start at the latest message, following new ones.
-      (goto-char (point-max))
-      (unless claude-reader--timer
-        (setq claude-reader--timer
-              (run-with-timer claude-reader-interval claude-reader-interval
-                              #'claude-reader--tick))))))
+    (claude-reader--show (claude-reader--buffer-for (current-buffer)))))
+
+(defun claude-reader--find-terminal ()
+  "Return this reader's terminal, or else the one where its session runs, or nil."
+  (when claude-reader--agent-id
+    (user-error "This is a subagent's conversation"))
+  (if (buffer-live-p claude-reader--terminal)
+      claude-reader--terminal
+    (when-let* ((transcript claude-reader--transcript)
+                (terminal (claude-reader--session-terminal
+                           (file-name-base transcript))))
+      (unless (claude-reader--reader terminal)
+        (claude-reader--attach terminal))
+      terminal)))
 
 (defun claude-reader-terminal-session-id (terminal)
   "Return the id of the session in TERMINAL, a ghostel buffer, or nil if unknown."
@@ -1594,11 +1676,9 @@ In a reader buffer, quit it."
 
 (defun claude-reader-terminal ()
   "Return this reader's terminal, a ghostel buffer."
-  (when claude-reader--agent-id
-    (user-error "This is a subagent's conversation"))
-  (unless (buffer-live-p claude-reader--terminal)
-    (user-error "The terminal of this reader is gone"))
-  claude-reader--terminal)
+  (or (claude-reader--find-terminal)
+      (user-error (substitute-command-keys
+                   "This session has no terminal: \\<claude-reader-mode-map>\\[claude-reader-show-terminal] resumes it in a new one"))))
 
 (defun claude-reader-session-id ()
   "Return the id of the terminal's current session, or nil if not known yet.
@@ -1606,15 +1686,31 @@ After /clear, the reader shows the old session until the new one has a
 message."
   claude-reader--session-id)
 
+(defun claude-reader--resume ()
+  (let ((id (file-name-base (or claude-reader--transcript
+                                (user-error "This reader has no session yet")))))
+    ;; Two processes would both write to the transcript.
+    (when-let* ((pid (claude-reader--session-pid id)))
+      (user-error "This session already runs elsewhere, in process %d" pid))
+    (let ((terminal (ghostel t)))
+      (with-current-buffer terminal
+        (ghostel-send-string (format "claude --resume %s\r" id)))
+      terminal)))
+
 (defun claude-reader-show-terminal ()
   "Show this reader's terminal in a window below the selected one, and select it.
-The window has `claude-reader-terminal-height' rows, and
-\\[delete-window] there leaves the reader alone again."
+Resume the session in a new terminal if it runs in none.  The window has
+`claude-reader-terminal-height' rows, and \\[delete-window] there leaves the
+reader alone again."
   (interactive)
-  (pop-to-buffer (claude-reader-terminal)
-                 `((display-buffer-reuse-window display-buffer-below-selected)
-                   ;; And the mode line.
-                   (window-height . ,(1+ claude-reader-terminal-height)))))
+  (let ((action `((display-buffer-reuse-window display-buffer-below-selected)
+                  ;; And the mode line.
+                  (window-height . ,(1+ claude-reader-terminal-height)))))
+    (pop-to-buffer (or (claude-reader--find-terminal)
+                       (claude-reader--attach
+                        (let ((display-buffer-overriding-action action))
+                          (save-current-buffer (claude-reader--resume)))))
+                   action)))
 
 (defun claude-reader--show-agent (id)
   "Show the transcript of the subagent ID in a reader of its own."
