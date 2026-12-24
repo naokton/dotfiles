@@ -27,8 +27,8 @@
   ;; `server-done' kills the draft buffer, fills the prompt box with the
   ;; draft, and then reports with `my/claude-draft-filled'.  A draft is
   ;; edited with `string-edit' below the selected window: the terminal's, or
-  ;; a claude-reader's, which hides the terminal, and then C-c C-c also
-  ;; sends it.
+  ;; a claude-reader's, which hides the terminal.  From there, C-c C-c also
+  ;; shows the terminal, and C-c C-<return> sends the draft.
 
   (defvar my/claude-draft-sends nil
     "Drafts to send once Claude Code has them in its prompt box.
@@ -38,8 +38,8 @@ claude-reader it was composed in, whose terminal Enter is pressed in.")
   (defvar-local my/claude-draft--file nil
     "In a buffer that edits a Claude Code draft, the draft's file.")
 
-  (defvar my/claude-draft--fill-only nil
-    "Non-nil while a draft composed in a reader is finished without sending it.")
+  (defvar my/claude-draft--fill-only t
+    "Nil while a draft composed in a reader is finished to be sent.")
 
   (defun my/claude-draft-session (buffer)
     "Return the session id of BUFFER if it visits a Claude Code draft, else nil.
@@ -63,27 +63,26 @@ The mod names a draft file claude-draft-SESSION-ID.md."
       (select-window win)
       (with-current-buffer reader (claude-reader-show-terminal))))
 
-  (defun my/claude-draft-fill-only ()
-    "Put the draft in Claude Code's prompt box without sending it.
-Show the terminal below the reader, to press Enter there."
+  (defun my/claude-draft-send ()
+    "Put the draft in Claude Code's prompt box and send it."
     (interactive)
-    (let ((my/claude-draft--fill-only t))
+    (let ((my/claude-draft--fill-only nil))
       (string-edit-done)))
 
   (defvar-keymap my/claude-draft-send-mode-map
-    "C-c C-o" #'my/claude-draft-fill-only)
+    "C-c C-<return>" #'my/claude-draft-send)
 
   (define-minor-mode my/claude-draft-send-mode
-    "Minor mode for a draft composed in a reader, which \\[string-edit-done] sends."
+    "Minor mode for a draft composed in a reader, which \\[my/claude-draft-send] sends."
     :interactive nil
     (setq-local header-line-format
                 (substitute-command-keys
-                 "\\<string-edit-minor-mode-map>\\[string-edit-done] sends, \\<my/claude-draft-send-mode-map>\\[my/claude-draft-fill-only] puts it in the prompt box, \\<string-edit-minor-mode-map>\\[string-edit-abort] aborts")))
+                 "\\<string-edit-minor-mode-map>\\[string-edit-done] puts it in the prompt box, \\<my/claude-draft-send-mode-map>\\[my/claude-draft-send] sends, \\<string-edit-minor-mode-map>\\[string-edit-abort] aborts")))
 
   (defun my/claude-draft-edit (draft)
     "Edit the Claude Code DRAFT, a buffer, with `string-edit'.
-In a reader, \\[string-edit-done] sends it.  If it is being edited already,
-show that buffer again, with its edits."
+In a reader, `my/claude-draft-send-mode' can also send it.  If it is being
+edited already, show that buffer again, with its edits."
     (let ((file (buffer-file-name draft)))
       (if-let* ((edit (seq-find (lambda (buf)
                                   (equal (buffer-local-value 'my/claude-draft--file buf)
@@ -114,7 +113,8 @@ show that buffer again, with its edits."
 
   (defun my/claude-draft--finish (file text reader)
     "Save TEXT as the draft FILE and give it back to Claude Code.
-If it was composed in READER, non-nil, also have it sent."
+If it was composed in READER, non-nil, show its terminal below, to press
+Enter there, or have the draft sent if `my/claude-draft--fill-only' is nil."
     (if-let* ((draft (find-buffer-visiting file)))
         (progn
           (with-current-buffer draft
@@ -136,8 +136,9 @@ If it was composed in READER, non-nil, also have it sent."
     "Hear from the emacs-compose mod whether Claude Code took the draft FILE.
 FILLED is non-nil when its prompt box holds the draft; else REFUSAL may
 say why, as \"dialog\", and the mod keeps the draft for the next compose.
-Send a draft composed in a reader by pressing Enter in its terminal, but
-not in a dialog that opened since, as for a permission: show it instead."
+Send a draft finished with `my/claude-draft-send' by pressing Enter in its
+terminal, but not in a dialog that opened since, as for a permission: show
+it instead."
     (let* ((name (file-name-nondirectory file))
            (reader (alist-get name my/claude-draft-sends nil nil #'equal)))
       (setf (alist-get name my/claude-draft-sends nil 'remove #'equal) nil)
@@ -828,7 +829,7 @@ current prompt draft with emacsclient."
   (defun my/claude-reader-compose ()
     "Compose a prompt for this reader's session below the reader.
 Claude Code's /compose opens the draft, as \\[my/ghostel-compose] does, and
-\\[string-edit-done] sends it; see `my/claude-draft-edit'."
+\\[string-edit-done] puts it in the prompt box; see `my/claude-draft-edit'."
     (interactive)
     (with-current-buffer (claude-reader-terminal)
       (unless (my/ghostel-claude-running-p)
