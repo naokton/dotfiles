@@ -39,19 +39,23 @@
    "user" uuid parent time
    `(message . ((content . ,(format "<command-name>%s</command-name>" name))))))
 
-(defun claude-reader-test--queued (uuid parent text &optional time mode)
-  "Return TEXT queued while Claude worked, with the commandMode MODE."
+(defun claude-reader-test--queued (uuid parent text &optional time mode origin)
+  "Return TEXT queued while Claude worked, with the commandMode MODE and ORIGIN."
   (claude-reader-test--entry
    "attachment" uuid parent time
    `(attachment . ((type . "queued_command") (commandMode . ,(or mode "prompt"))
-                   (prompt . ,text)))))
+                   (prompt . ,text)
+                   ,@(and origin `((origin . ,origin)))))))
+
+(defun claude-reader-test--notified (uuid parent text &optional time)
+  (claude-reader-test--entry "user" uuid parent time
+                             '(origin . ((kind . "task-notification")))
+                             `(message . ((content . ,text)))))
 
 (defun claude-reader-test--event (uuid parent summary &optional time)
   "Return a background task's notification with SUMMARY."
-  (claude-reader-test--entry
-   "user" uuid parent time
-   '(origin . ((kind . "task-notification")))
-   `(message . ((content . ,(format "<summary>%s</summary>" summary))))))
+  (claude-reader-test--notified
+   uuid parent (format "<summary>%s</summary>" summary) time))
 
 (defun claude-reader-test--reply (uuid parent text &optional model effort)
   "Return Claude's reply TEXT, from MODEL at EFFORT."
@@ -603,6 +607,358 @@
                           (treesit-node-at (claude-reader-test--find "…") 'markdown)
                           "\\`paragraph\\'")))
           (should (equal (string-trim (treesit-node-text paragraph t)) "…")))))))
+
+;;; Subagents
+
+(defconst claude-reader-test--report "# Result\n\nFound **three** files\n\n| a | b |\n|-|-|\n| 1 | 2 |"
+  "A subagent's last reply.")
+
+(defun claude-reader-test--notification (reply)
+  "Return the text that tells Claude the background agent x1 ended with REPLY."
+  (format "<task-notification>\n<task-id>x1</task-id>\n<status>completed</status>
+<summary>Agent \"Look\" finished</summary>\n<result>%s</result>
+<usage><tool_uses>1</tool_uses></usage>\n</task-notification>" reply))
+
+(defun claude-reader-test--agent-result (uuid parent id reply)
+  "Return the result of an Agent tool call: the subagent ID's REPLY, or nil."
+  (claude-reader-test--entry
+   "user" uuid parent nil
+   `(message . ((content . [((type . "tool_result") (content . "hand-back"))])))
+   `(toolUseResult . ((status . "completed") (agentId . ,id) (agentType . "Explore")
+                      (content . ,(if reply `[((type . "text") (text . ,reply))] []))))))
+
+(defun claude-reader-test--sidechain (line)
+  (concat (string-remove-suffix "}\n" line) ",\"isSidechain\":true}\n"))
+
+(defmacro claude-reader-test--with-agent (id meta entries &rest body)
+  "Evaluate BODY with the files of the subagent ID beside this transcript.
+META is what its .meta.json has, and ENTRIES its messages."
+  (declare (indent 3) (debug t))
+  `(let ((dir (file-name-sans-extension claude-reader--transcript)))
+     (unwind-protect
+         (progn
+           (make-directory (expand-file-name "subagents" dir) t)
+           (write-region (json-serialize ,meta) nil
+                         (format "%s/subagents/agent-%s.meta.json" dir ,id) nil 'silent)
+           (write-region (mapconcat #'claude-reader-test--sidechain (list ,@entries))
+                         nil (format "%s/subagents/agent-%s.jsonl" dir ,id) nil 'silent)
+           ,@body)
+       (dolist (buf (claude-reader--buffers))
+         (when (buffer-local-value 'claude-reader--agent-id buf)
+           (kill-buffer buf)))
+       (delete-directory dir t))))
+
+(ert-deftest claude-reader-test-report-folds ()
+  "A background agent's reply unfolds below its line, however it arrives."
+  (let ((text (claude-reader-test--notification claude-reader-test--report)))
+    (dolist (entry (list (claude-reader-test--notified "u2" "u1" text "10:01:00")
+                         (claude-reader-test--entry
+                          "attachment" "u2" "u1" "10:01:00"
+                          `(attachment . ((type . "queued_command")
+                                          (commandMode . "task-notification")
+                                          (origin . ((kind . "task-notification")))
+                                          (prompt . ,text))))))
+      (claude-reader-test--with-reader
+          ((claude-reader-test--prompt "u1" nil "Go") entry
+           (claude-reader-test--reply "a1" "u2" "Thanks"))
+        (let ((folded (claude-reader-test--visible)))
+          (should (string-search "\n↳ Agent \"Look\" finished · ▸ Show reply · Open conversation\n\nThanks"
+                                 folded))
+          (goto-char (claude-reader-test--find "Agent"))
+          (execute-kbd-macro (kbd "TAB"))
+          (should (string-search "Result\n\nFound " (claude-reader-test--visible)))
+          (should (string-search "\n▾ Show less\n\nThanks" (claude-reader-test--visible)))
+          (should (claude-reader-test--bold-p "three"))
+          (claude-reader-refresh)
+          (should (string-search "\n▾ Show less\n\nThanks" (claude-reader-test--visible)))
+          (goto-char (claude-reader-test--find "Agent"))
+          (claude-reader-toggle-prompt)
+          (goto-char (- (claude-reader-test--find "\nThanks") 1))
+          (execute-kbd-macro (kbd "TAB"))
+          (should (< (point) (claude-reader-test--find "Result")))
+          (goto-char (1- (claude-reader-test--find "\nThanks")))
+          (push-button (1- (point)))
+          (should (equal (claude-reader-test--visible) folded))
+          (goto-char (claude-reader-test--find "three"))
+          (claude-reader-toggle-prompt)
+          (claude-reader-toggle-prompt)
+          (should-not (invisible-p (point)))
+          (should (equal (length (claude-reader--imenu-index)) 2)))))))
+
+(ert-deftest claude-reader-test-report-is-unescaped ()
+  "A report shows the characters that its notification escapes."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--notified
+        "u2" "u1" (claude-reader-test--notification
+                   "`a &lt; b &amp;&amp; &lt;/result&gt; &amp;lt;`")))
+    (should (claude-reader-test--shown-p "`a < b && </result> &lt;`\n"))))
+
+(ert-deftest claude-reader-test-links-in-report ()
+  "The links and headings of a report keep their own keys and clicks."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--agent-result
+        "r1" "u1" "x1" "# Head\n\nhttps://a.example/x and [label](https://b.example/y)")
+       (claude-reader-test--reply "a1" "r1" "# Title\n\nhttps://c.example/"))
+    (goto-char (claude-reader-test--find "Open conversation"))
+    (execute-kbd-macro (kbd "TAB"))
+    (should (looking-at-p "https://c"))
+    (goto-char (claude-reader-test--find "Agent"))
+    (claude-reader-toggle-prompt)
+    (let* ((opened nil)
+           (browse-url-browser-function (lambda (url &rest _) (push url opened))))
+      (dolist (string '("https://a" "label"))
+        (let ((pos (claude-reader-test--find string)))
+          (goto-char pos)
+          (should (mouse-on-link-p pos))
+          (execute-kbd-macro (kbd "RET"))
+          (execute-kbd-macro
+           (vector `(mouse-2 (,(selected-window) ,pos (0 . 0) 0 nil ,pos))))))
+      (should (equal (nreverse opened)
+                     '("https://a.example/x" "https://a.example/x"
+                       "https://b.example/y" "https://b.example/y"))))
+    (goto-char (claude-reader-test--find "https://a"))
+    (execute-kbd-macro (kbd "TAB"))
+    (should (<= (claude-reader-test--find "[label") (point)
+                (claude-reader-test--find "label]")))
+    (should (eq (progn (goto-char (claude-reader-test--find "Head"))
+                       (key-binding (kbd "TAB")))
+                (progn (goto-char (claude-reader-test--find "Title"))
+                       (key-binding (kbd "TAB")))))))
+
+(ert-deftest claude-reader-test-agent-without-reply-opens ()
+  "The conversation of a subagent that left no reply opens too."
+  (claude-reader-test--with-reader ((claude-reader-test--prompt "u1" nil "Go"))
+    (claude-reader-test--with-agent "x1" '((description . "Look"))
+        ((claude-reader-test--prompt "s1" nil "Do it"))
+      (claude-reader-test--add
+       (claude-reader-test--notified
+        "u2" "u1" "<task-id>x1</task-id><summary>Agent \"Look\" failed</summary>")
+       (claude-reader-test--notified
+        "u3" "u2" "<task-id>b1</task-id><summary>Command done</summary>")
+       (claude-reader-test--agent-result "u4" "u3" "x1" nil))
+      (let ((shown (claude-reader-test--visible)))
+        (should (string-search "↳ Agent \"Look\" failed · Open conversation\n" shown))
+        (should (string-search "↳ Command done\n" shown))
+        (should (string-search "↳ Agent \"Look\" finished · Open conversation\n" shown)))
+      (goto-char (claude-reader-test--find "Agent"))
+      (execute-kbd-macro "o")
+      (should (claude-reader-test--shown-p "Do it")))))
+
+(ert-deftest claude-reader-test-click-opens-agent-in-its-window ()
+  "A click in another window opens the conversation in the window clicked."
+  (claude-reader-test--with-reader ((claude-reader-test--prompt "u1" nil "Go"))
+    (claude-reader-test--with-agent "x1" '((description . "Look"))
+        ((claude-reader-test--prompt "s1" nil "Do it"))
+      (claude-reader-test--add
+       (claude-reader-test--agent-result "r1" "u1" "x1" "reply"))
+      (let ((window (selected-window))
+            (button (claude-reader-test--find "Open conversation"))
+            (other (split-window)))
+        (select-window other)
+        (switch-to-buffer (get-buffer-create "*scratch*"))
+        (execute-kbd-macro (vector `(mouse-2 (,window ,button (0 . 0) 0 nil ,button))))
+        (should (equal (buffer-name (window-buffer window)) "*Claude agent: Look*"))
+        (should (equal (buffer-name (window-buffer other)) "*scratch*"))))))
+
+(ert-deftest claude-reader-test-agent-links-in-worktree ()
+  "File names in the messages of a subagent are relative to its worktree."
+  (let* ((worktree (file-name-as-directory (make-temp-file "worktree" t)))
+         (there (expand-file-name "only-there.el" worktree))
+         (text "`./only-there.el` and [this](./only-there.el)")
+         (opened nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'find-file-other-window)
+                   (lambda (name) (push name opened)))
+                  ((symbol-function 'ghostel--file-uri-decode) #'identity))
+          (write-region "" nil there nil 'silent)
+          (claude-reader-test--with-reader ((claude-reader-test--prompt "u1" nil "Go"))
+            (claude-reader-test--with-agent "x1" `((worktreePath . ,worktree))
+                ((claude-reader-test--reply "s1" nil text))
+              (claude-reader-test--add
+               (claude-reader-test--agent-result "r1" "u1" "x1" text))
+              (dotimes (_ 2)
+                (should (push-button (claude-reader-test--find "./only-there.el")))
+                (should (push-button (claude-reader-test--find "this")))
+                (goto-char (point-min))
+                (unless claude-reader--agent-id
+                  (goto-char (claude-reader-test--find "Agent"))
+                  (claude-reader-open-agent)
+                  (font-lock-ensure)))
+              (should (equal opened (make-list 4 there)))
+              (write-region (json-serialize '((parentAgentId . "x1"))) nil
+                            (claude-reader--agent-file "y1" ".meta.json") nil 'silent)
+              (should (equal (claude-reader--agent-directory "y1") worktree))
+              (setq opened nil)
+              (delete-directory worktree t)
+              (push-button (claude-reader-test--find "this"))
+              (claude-reader-refresh)
+              (should (equal default-directory claude-reader--session-directory))
+              (quit-window)
+              (push-button (claude-reader-test--find "this"))
+              (should (equal opened (make-list 2 (expand-file-name "only-there.el")))))))
+      (when (file-directory-p worktree)
+        (delete-directory worktree t)))))
+
+(ert-deftest claude-reader-test-waited-agent-starts-no-work ()
+  "The duration of a turn whose start is hidden stays the recorded one."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--command "u1" nil "/theme" "10:00:00")
+       (claude-reader-test--agent-result "r1" "u1" "x1" "reply")
+       (claude-reader-test--done "d1" "r1" "10:10:00" 60000))
+    (should (string-search "· 1m" (claude-reader-test--text)))
+    (should-not (string-search "· 10m" (claude-reader-test--text)))))
+
+(ert-deftest claude-reader-test-queued-report-without-origin ()
+  "A queued report shows by its commandMode alone."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--queued
+        "u2" "u1" (claude-reader-test--notification "reply") nil "task-notification"))
+    (should (claude-reader-test--shown-p "Agent \"Look\" finished"))))
+
+(ert-deftest claude-reader-test-queued-task-without-report ()
+  "A background command's notification during work stays hidden."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--queued
+        "u2" "u1" "<task-notification><summary>Command</summary></task-notification>"
+        nil "task-notification"))
+    (should-not (claude-reader-test--shown-p "Command"))))
+
+(ert-deftest claude-reader-test-report-table-fits ()
+  "Fitting a report's table in another width leaves all of it folded."
+  (cl-letf* ((width 100)
+             ((symbol-function 'window-body-width) (lambda (&rest _) width)))
+    (claude-reader-test--with-reader
+        ((claude-reader-test--prompt "u1" nil "Go")
+         (claude-reader-test--agent-result
+          "r1" "u1" "x1" (concat "| a | b |\n|-|-|\n| x | "
+                                 (string-join (make-list 40 "word") " ") " |")))
+      (let ((folded (claude-reader-test--visible)))
+        (dolist (w '(100 30 100))
+          (setq width w)
+          (claude-reader--wrap-tables (selected-window))
+          (should (equal (claude-reader-test--visible) folded)))))))
+
+(defconst claude-reader-test--pointer
+  "This agent's report was delivered to you as a message from \"x1\"."
+  "What stands for the report of a subagent that handed it back.")
+
+(defun claude-reader-test--handback (report)
+  "Return the origin of the message in which the subagent x1 hands back REPORT."
+  `((kind . "peer") (from . "x1") (name . "Explore") (handback . t)
+    (handbackReportText . ,report)))
+
+(ert-deftest claude-reader-test-handed-back-report ()
+  "A report that came as a message shows once, however Claude got it."
+  (let* ((origin (claude-reader-test--handback "the report"))
+         (queued (claude-reader-test--queued "u2" "u1" "wrapped" nil nil origin))
+         (idle (claude-reader-test--entry
+                "user" "u2" "u1" nil `(origin . ,origin) '(isMeta . t)
+                '(message . ((content . "wrapped")))))
+         (notified (claude-reader-test--notified
+                    "u3" "u2" (claude-reader-test--notification
+                               claude-reader-test--pointer)))
+         (waited (claude-reader-test--agent-result
+                  "u3" "u2" "x1" claude-reader-test--pointer)))
+    (dolist (entries (list (list queued notified) (list idle notified)
+                           (list waited queued)))
+      (claude-reader-test--with-reader
+          ((claude-reader-test--prompt "u1" nil "Go") (car entries) (cadr entries))
+        (let ((shown (claude-reader-test--visible)))
+          (should (string-search "\n↳ Agent \"Explore\" finished · ▸ Show reply · Open conversation\n"
+                                 shown))
+          (should (= (cl-count ?↳ shown) 1)))
+        (goto-char (claude-reader-test--find "Agent"))
+        (execute-kbd-macro (kbd "TAB"))
+        (should (claude-reader-test--shown-p "the report"))))))
+
+(ert-deftest claude-reader-test-handed-back-report-in-body ()
+  "A report that is only in its message shows without the message's indent."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--queued
+        "u2" "u1" "wrapped" nil nil
+        '((kind . "peer") (from . "x1") (name . "Explore") (handback . t)
+          (body . "A preamble. The report follows:\n  ```\n  a\n    b\n  ```"))))
+    (should (claude-reader-test--shown-p "\na\n  b\n"))
+    (should-not (claude-reader-test--shown-p "preamble"))))
+
+(ert-deftest claude-reader-test-handed-back-report-not-found ()
+  "A subagent whose report is not found still has its conversation to open."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--queued
+        "u2" "u1" "wrapped" nil nil
+        '((kind . "peer") (from . "x1") (name . "Explore") (handback . t)
+          (body . "In a form not known."))))
+    (should (string-search "\n↳ Agent \"Explore\" finished · Open conversation\n"
+                           (claude-reader-test--visible)))))
+
+(ert-deftest claude-reader-test-handed-back-report-starts-no-work ()
+  "A report that comes during work leaves the recorded duration of its turn."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--command "u1" nil "/theme" "10:00:00")
+       (claude-reader-test--queued
+        "u2" "u1" "wrapped" "10:09:00" nil (claude-reader-test--handback "r"))
+       (claude-reader-test--done "d1" "u2" "10:10:00" 120000))
+    (should (string-search "· 2m" (claude-reader-test--text)))))
+
+(ert-deftest claude-reader-test-agent-conversation-ends-with-report ()
+  "A subagent's conversation shows the report that it handed back."
+  (claude-reader-test--with-reader ((claude-reader-test--prompt "u1" nil "Go"))
+    (claude-reader-test--with-agent "x1" '((description . "Look"))
+        ((claude-reader-test--prompt "s1" nil "Do it")
+         (claude-reader-test--entry
+          "assistant" "s2" "s1" nil
+          '(message . ((content . [((type . "tool_use") (name . "SubagentHandback")
+                                    (input . ((message . "the report"))))])))))
+      (claude-reader-test--add
+       (claude-reader-test--agent-result "r1" "u1" "x1" "reply"))
+      (goto-char (claude-reader-test--find "Agent"))
+      (claude-reader-open-agent)
+      (should (claude-reader-test--shown-p "the report"))
+      (should-not (claude-reader-test--shown-p "SubagentHandback")))))
+
+(ert-deftest claude-reader-test-open-agent ()
+  "A subagent's conversation opens in a reader of its own, and follows it."
+  (claude-reader-test--with-reader ((claude-reader-test--prompt "u1" nil "Go"))
+    (claude-reader-test--with-agent "x1" '((description . "Look at files"))
+        ((claude-reader-test--prompt "s1" nil "Do it")
+         (claude-reader-test--tool "s2" "s1" "Say hi")
+         (claude-reader-test--reply "s4" "s2" "final"))
+      (claude-reader-test--add
+       (claude-reader-test--agent-result "r1" "u1" "x1" "final")
+       (claude-reader-test--sidechain
+        (claude-reader-test--reply "s9" "r1" "not of this thread")))
+      (should (claude-reader-test--shown-p "Agent \"Look at files\" finished"))
+      (should-not (claude-reader-test--shown-p "not of this thread"))
+      (goto-char (point-min))
+      (should-error (claude-reader-open-agent) :type 'user-error)
+      (claude-reader-test--add
+       (claude-reader-test--agent-result "r2" "r1" "x2" "without files"))
+      (goto-char (claude-reader-test--find "Agent \"Explore\" finished"))
+      (should-error (claude-reader-open-agent) :type 'user-error)
+      (goto-char (claude-reader-test--find "Agent"))
+      (let ((reader (current-buffer)))
+        (execute-kbd-macro "o")
+        (should claude-reader--agent-id)
+        (should (bobp))
+        (dolist (string '("Do it" "- Bash: Say hi" "final"))
+          (should (claude-reader-test--shown-p string)))
+        (claude-reader-test--add
+         (claude-reader-test--sidechain
+          (claude-reader-test--reply "s5" "s4" "more")))
+        (should (claude-reader-test--shown-p "more"))
+        (should-error (claude-reader-terminal) :type 'user-error)
+        (let ((agent (current-buffer)))
+          (quit-window)
+          (should (eq (current-buffer) reader))
+          (goto-char (claude-reader-test--find "Agent"))
+          (claude-reader-open-agent)
+          (should (eq (current-buffer) agent)))))))
 
 ;;; Branches
 
