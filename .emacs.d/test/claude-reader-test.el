@@ -175,7 +175,7 @@
                          "| one two   | 日本語    |\n"
                          "| three     | の、文章  |\n"
                          "|           | です      |\n"
-                         "| \u00a0         |           |\n"
+                         "| - - - - - | - - - - - |\n"
                          "| x         | abcdefghi |\n"
                          "|           | jkl       |"))))
 
@@ -211,7 +211,7 @@
       (should (equal (claude-reader-test--text) wide)))))
 
 (ert-deftest claude-reader-test-table-wrapped-is-one-table ()
-  "The blank rows of a wrapped table do not end it."
+  "The dashes between the rows of a wrapped table do not end it."
   (claude-reader-test--with-reader ()
     (setq claude-reader--width 30)
     (claude-reader-test--add

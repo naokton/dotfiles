@@ -563,7 +563,7 @@ ends a turn that the user stopped, which has no end of its own."
 ;; column, which puts every pipe on the grid whatever the fonts.
 ;;
 ;; A table wider than the window has its cells wrapped: a row becomes
-;; several, with a blank one between rows.  The table keeps its cells
+;; several, with a row of dashes between rows.  The table keeps its cells
 ;; in a text property, to be wrapped again when the width changes.
 ;;
 ;; The markdown grammar has no inline markup in cells, so the mode would
@@ -698,6 +698,14 @@ no-break space, displayed as padding too."
      (number-sequence 0 (1- (apply #'max (mapcar #'length wrapped))))
      "\n")))
 
+(defun claude-reader--table-rule (widths)
+  ;; With spaces, or the parser takes the row above for a header.
+  (claude-reader--format-row
+   (mapcar (lambda (width)
+             (string-join (make-list (/ (1+ width) 2) "-") " "))
+           widths)
+   widths))
+
 (defun claude-reader--format-table (rows &optional width)
   "Return the table ROWS aligned, and wrapped to WIDTH if non-nil."
   (let* ((aligns (mapcar (lambda (cell)
@@ -724,7 +732,7 @@ no-break space, displayed as padding too."
                                                   widths aligns)))
               ;; Set the rows apart when one of them is wrapped.
               (if (seq-some (lambda (row) (string-search "\n" row)) body)
-                  (let ((rule (claude-reader--format-row nil widths)))
+                  (let ((rule (claude-reader--table-rule widths)))
                     (cdr (mapcan (lambda (row) (list rule row)) body)))
                 body))
       "\n")
