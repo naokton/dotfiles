@@ -522,6 +522,36 @@
         (should (car bindings))
         (should (eq (car bindings) (cadr bindings)))))))
 
+(ert-deftest claude-reader-test-tab-skips-hidden-links ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt
+        "u1" nil (concat "https://a.example/\n" (claude-reader-test--lines 20)
+                         "\nhttps://c.example/\nhttps://d.example/"))
+       (claude-reader-test--reply
+        "a1" "u1" "[`code`](https://e.example/) https://b.example/"))
+    (goto-char (claude-reader-test--find "https://a"))
+    ;; This link starts with hidden markup.
+    (execute-kbd-macro (kbd "TAB"))
+    (should (<= (claude-reader-test--find "[`code") (point)
+                (claude-reader-test--find "code`")))
+    (execute-kbd-macro (kbd "TAB"))
+    (should (looking-at-p "https://b"))
+    (execute-kbd-macro (kbd "<backtab> <backtab>"))
+    (should (looking-at-p "https://a"))
+    (claude-reader-toggle-prompt)
+    (goto-char (claude-reader-test--find "https://a"))
+    (execute-kbd-macro (kbd "TAB"))
+    (should (looking-at-p "https://c"))))
+
+(ert-deftest claude-reader-test-tab-with-only-hidden-links ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt
+        "u1" nil (concat (claude-reader-test--lines 20)
+                         "\nhttps://c.example/\nhttps://d.example/")))
+    (goto-char (point-min))
+    (should-error (claude-reader-next-button 1) :type 'user-error)
+    (should (bobp))))
+
 (ert-deftest claude-reader-test-links-in-long-prompt ()
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt

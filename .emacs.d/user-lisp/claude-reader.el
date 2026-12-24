@@ -131,7 +131,9 @@ HH:MM it was sent.")
   "n" #'claude-reader-next-prompt
   "p" #'claude-reader-previous-prompt
   "q" #'quit-window
-  "TAB" #'claude-reader-toggle-prompt)
+  "TAB" #'claude-reader-toggle-prompt
+  "<remap> <forward-button>" #'claude-reader-next-button
+  "<remap> <backward-button>" #'claude-reader-previous-button)
 
 (defun claude-reader--markdown-p (node)
   "Return non-nil unless NODE is in a tool or event line, which is plain text."
@@ -889,6 +891,35 @@ known yet when the first prompts are inserted."
   (if-let* ((fold (get-char-property (point) 'claude-reader-fold)))
       (claude-reader--toggle-fold fold)
     (markdown-ts-outline-cycle)))
+
+(defun claude-reader--folded-p (pos)
+  ;; Not `invisible-p': many links start with hidden markup.
+  (seq-some (lambda (ov)
+              (and (overlay-get ov 'claude-reader-button)
+                   (overlay-get ov 'invisible)))
+            (overlays-at pos)))
+
+(defun claude-reader-next-button (n)
+  "Move to the Nth next button that no fold hides."
+  (interactive "p")
+  ;; Point would move out of a button that starts with hidden markup.
+  (setq disable-point-adjustment t)
+  (dotimes (_ (abs n))
+    (let ((start (point))
+          (step (if (< n 0) -1 1))
+          (first nil))
+      (forward-button step t t)
+      (while (claude-reader--folded-p (point))
+        (when (eql (point) first)
+          (goto-char start)
+          (user-error "No other button"))
+        (setq first (or first (point)))
+        (forward-button step t t)))))
+
+(defun claude-reader-previous-button (n)
+  "Move to the Nth previous button that no fold hides."
+  (interactive "p")
+  (claude-reader-next-button (- n)))
 
 (defun claude-reader--insert-prompt (text images time)
   "Insert the user's prompt TEXT, and IMAGES in place of its [Image #N] labels.
