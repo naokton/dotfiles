@@ -16,6 +16,9 @@
 ;; /clear or /resume.  The reader's mode line shows the program status
 ;; Claude Code reports to the terminal, as ghostel's does.
 ;;
+;; .claude/statusline-command.sh of the dotfiles repository saves the current
+;; model and effort, for the header line, in ~/.cache/claude-reader/SESSION-ID.
+;;
 ;; Its tests are in .emacs.d/test/claude-reader-test.el of the dotfiles
 ;; repository, which says how to run them.
 
@@ -87,6 +90,9 @@ turn's duration in the table of contents.")
 (defface claude-reader-image '((t :box (:line-width 1 :color "gray60")))
   "Face for the images the user pasted; its box draws their border.")
 
+(defvar claude-reader--model-directory "~/.cache/claude-reader/"
+  "Where the status line command saves the current model of each session.")
+
 (defvar claude-reader--timer nil)
 
 (defvar-local claude-reader--terminal nil
@@ -110,6 +116,10 @@ START is a marker, TITLE the start of the prompt's text, and CLOCK the
 HH:MM it was sent.")
 (defvar-local claude-reader--width nil
   "The width in columns that tables are fitted in, or nil before one is known.")
+(defvar-local claude-reader--current-model nil
+  "The session's current model and effort, as \"Opus 5.6 high\", or nil.")
+(defvar-local claude-reader--turn-model nil
+  "The model and effort of the last reply in this turn, or nil before one.")
 (defvar-local claude-reader--last-uuid nil
   "The uuid of the last transcript entry read.")
 
@@ -199,6 +209,17 @@ relative file names in its messages are relative to."
       ;; Claude Code creates it with the first message, after the session
       ;; file.
       (claude-reader--find-transcript id))))
+
+(defun claude-reader--update-current-model ()
+  (let ((model (when-let* ((id claude-reader--session-id))
+                 (ignore-errors
+                   (with-temp-buffer
+                     (insert-file-contents
+                      (expand-file-name id claude-reader--model-directory))
+                     (string-trim (buffer-string)))))))
+    (unless (equal model claude-reader--current-model)
+      (setq claude-reader--current-model model)
+      (force-mode-line-update))))
 
 ;;; Transcript parsing
 
@@ -357,6 +378,27 @@ no end of its own."
           (when (equal (alist-get 'subtype entry) "turn_duration")
             (list (list 'done (or (alist-get 'durationMs entry) 0)
                         nil time)))))))))
+
+(defun claude-reader--entry-model (entry)
+  (when-let* (((equal (alist-get 'type entry) "assistant"))
+              ((not (alist-get 'isSidechain entry)))
+              (id (alist-get 'model (alist-get 'message entry)))
+              ;; Recorded for an API error.
+              ((not (equal id "<synthetic>"))))
+    ;; Claude Code before 2.1.212 did not record the effort.
+    (string-join (delq nil (list (claude-reader--model-name id)
+                                 (alist-get 'effort entry)))
+                 " ")))
+
+(defun claude-reader--model-name (id)
+  (if (string-match (rx bos "claude-" (group (+ (any "a-z")))
+                        "-" (group (+ digit))
+                        (? "-" (group (** 1 2 digit)))
+                        (? "-" (= 8 digit)) eos)
+                    id)
+      (concat (capitalize (match-string 1 id)) " " (match-string 2 id)
+              (and (match-string 3 id) (concat "." (match-string 3 id))))
+    id))
 
 (defun claude-reader--format-duration (ms)
   "Return the duration MS milliseconds as in \"1h 2m\", \"1m 37s\" or \"45s\"."
@@ -808,13 +850,24 @@ and marked with an arrow, so it does not pass for the prompt itself."
          (above (seq-drop-while (lambda (prompt) (> (car prompt) top))
                                 claude-reader--prompts))
          (count (format " %s/%d" (if above (length above) "-")
-                        (length claude-reader--prompts))))
-    (if (and above (< (caar above) top))
-        ;; %-escaped: the header line reads % as a mode line construct.
-        (concat count (propertize (concat "  ↑ " (string-replace
-                                                 "%" "%%" (nth 1 (car above))))
-                                  'face 'shadow))
-      count)))
+                        (length claude-reader--prompts)))
+         (model claude-reader--current-model)
+         ;; The header line starts at the left margin.
+         (room (- (+ (window-width) (or (car (window-margins)) 0))
+                  (string-width count) (string-width (or model "")) 2))
+         (dim (lambda (text)
+                ;; %-escaped: the header line reads % as a mode line construct.
+                (propertize (string-replace "%" "%%" text) 'face 'shadow))))
+    (concat
+     count
+     (when (and above (< (caar above) top))
+       (funcall dim (truncate-string-to-width
+                     (concat "  ↑ " (nth 1 (car above))) (max 0 room)
+                     nil nil "…")))
+     (when model
+       (concat (propertize " " 'display
+                           `(space :align-to (- right ,(string-width model))))
+               (funcall dim model))))))
 
 (defun claude-reader--last-mark (prop beg end)
   "Return the last match of non-nil PROP that starts between BEG and END."
@@ -887,7 +940,9 @@ MS is a done turn's own duration in milliseconds, and TIME when it ended."
                       (duration (concat "interrupted after " duration))
                       (t "interrupted"))))
     (insert (format "%s %s · %s\n" (if (eq kind 'done) "✓" "✗")
-                    (format-time-string "%H:%M" end) label))
+                    (format-time-string "%H:%M" end)
+                    (string-join (delq nil (list label claude-reader--turn-model))
+                                 " · ")))
     (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
     (put-text-property beg (1+ beg) 'claude-reader-done label)
     (setq claude-reader--working nil)))
@@ -912,7 +967,8 @@ milliseconds.  ROLE is a prompt's, as `claude-reader--entry-parts' says."
       ;; What comes while Claude works joins that work.
       (unless (and claude-reader--working
                    (or (eq kind 'event) (eq role 'queued)))
-        (setq claude-reader--work-start (and time (date-to-time time)))))
+        (setq claude-reader--work-start (and time (date-to-time time))
+              claude-reader--turn-model nil)))
     (setq claude-reader--working t))
   ;; Consecutive tool lines form one list; any other part is its own block.
   (cond ((bobp))
@@ -993,9 +1049,13 @@ next read starts after it."
   (dolist (entry entries)
     (let ((end (point-max)))
       (condition-case err
-          (pcase-dolist (`(,kind ,text ,images ,time ,role)
-                         (claude-reader--entry-parts entry))
-            (claude-reader--insert-part kind text images time role))
+          (progn
+            (setq claude-reader--turn-model
+                  (or (claude-reader--entry-model entry)
+                      claude-reader--turn-model))
+            (pcase-dolist (`(,kind ,text ,images ,time ,role)
+                           (claude-reader--entry-parts entry))
+              (claude-reader--insert-part kind text images time role)))
         (error
          (claude-reader--truncate (min end (point-max)))
          (message "claude-reader: skipped a transcript entry: %S" err))))))
@@ -1051,6 +1111,7 @@ without the branches left, and keep the windows where they are."
         claude-reader--work-start nil
         claude-reader--working nil
         claude-reader--prompts nil
+        claude-reader--turn-model nil
         claude-reader--last-uuid nil))
 
 (defun claude-reader--update ()
@@ -1058,6 +1119,7 @@ without the branches left, and keep the windows where they are."
   (when-let* ((transcript (claude-reader--current-transcript))
               ((not (equal transcript claude-reader--transcript))))
     (claude-reader--reset transcript))
+  (claude-reader--update-current-model)
   (when-let* ((transcript claude-reader--transcript)
               (size (file-attribute-size (file-attributes transcript))))
     ;; A file shorter than what was read was rewritten: read it again.
