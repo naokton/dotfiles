@@ -602,6 +602,7 @@ QUERY is a plist for `consult--buffer-query'.  It ignores
   (isearch-mode-end-hook . skk-isearch-mode-cleanup)
   :setq
   (default-input-method . "japanese-skk")
+  (skk-jisyo . '("~/.skk-jisyo" . utf-8))
   (skk-use-act . t)
   (skk-kakutei-when-unique-candidate . t)
   (skk-extra-jisyo-file-list
