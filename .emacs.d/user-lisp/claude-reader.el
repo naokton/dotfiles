@@ -1139,6 +1139,14 @@ In a reader buffer, quit it."
               (run-with-timer claude-reader-interval claude-reader-interval
                               #'claude-reader--tick))))))
 
+(defun claude-reader-terminal-session-id (terminal)
+  "Return the id of the session in TERMINAL, a ghostel buffer, or nil if unknown."
+  (when-let* ((file (claude-reader--session-file terminal)))
+    (ignore-errors
+      (with-temp-buffer
+        (insert-file-contents file)
+        (alist-get 'sessionId (json-parse-buffer :object-type 'alist))))))
+
 (defun claude-reader-terminal ()
   "Return this reader's terminal, a ghostel buffer."
   (unless (buffer-live-p claude-reader--terminal)
