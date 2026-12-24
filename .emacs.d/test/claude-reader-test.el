@@ -382,8 +382,6 @@
 ;;; Clicks
 
 (ert-deftest claude-reader-test-click-after-hidden-text ()
-  "A click after hidden text puts point there, wherever point was before.
-C-a or M-m then stays on the line."
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil "Prompt")
        (claude-reader-test--reply
@@ -396,7 +394,7 @@ C-a or M-m then stays on the line."
         (dolist (from (list (point-min) (point-max)))
           (dolist (key '("C-a" "M-m"))
             (goto-char from)
-            ;; Run the command loop, which adjusts point after each command.
+            ;; Only the command loop adjusts point.
             (execute-kbd-macro (vector `(down-mouse-1 ,posn) `(mouse-1 ,posn 1)))
             (should (equal (list text from (point)) (list text from pos)))
             (execute-kbd-macro (kbd key))

@@ -160,13 +160,10 @@ A prompt's is its time, and a report's (AGENT-ID . TIME).")
   "Return non-nil unless NODE is in a tool or event line, which is plain text."
   (not (get-text-property (treesit-node-start node) 'claude-reader-plain)))
 
-;; After each command, Emacs moves point over hidden text, in the direction
-;; that point moved.  So a click from below ended on the second character
-;; after the text: its press put point before the text, and its release
-;; then seemed to cross it.  From after the text, C-a at the start of a line
-;; likewise ended on the line above.
+;; Emacs moves point over hidden text after each command.  A click is two,
+;; press and release, so one from below ended a character too far.  C-a from
+;; just after hidden text ended on the line above.
 (defun claude-reader--keep-point ()
-  "Keep point where a click, C-a or M-m put it."
   (when (memq this-command '(mouse-set-point beginning-of-visual-line
                              back-to-indentation
                              ;; C-a in init.el.
