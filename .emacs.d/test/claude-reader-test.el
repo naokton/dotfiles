@@ -375,6 +375,235 @@
       (should (string-suffix-p " Question" (nth 0 labels)))
       (should (equal (string-trim (nth 1 labels)) "It is done. · 30s")))))
 
+;;; Folding
+
+(defun claude-reader-test--lines (n)
+  (mapconcat (lambda (i) (format "line %d" i)) (number-sequence 1 n) "\n"))
+
+(defun claude-reader-test--visible ()
+  (let ((pos (point-min))
+        (text ""))
+    (while (< pos (point-max))
+      (let ((next (next-char-property-change pos))
+            (display (get-char-property pos 'display)))
+        (unless (invisible-p pos)
+          (setq text (concat text (if (stringp display)
+                                      display
+                                    (buffer-substring-no-properties pos next)))))
+        (setq pos next)))
+    text))
+
+(ert-deftest claude-reader-test-long-prompt-folds ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 30))
+       (claude-reader-test--reply "a1" "u1" "reply"))
+    (let ((text (claude-reader-test--text))
+          (folded (claude-reader-test--visible)))
+      (should (string-search "\nline 10\n▸ 20 more lines\n\nreply" folded))
+      (goto-char (claude-reader-test--find "line 3"))
+      (claude-reader-toggle-prompt)
+      (should (string-search "\nline 30\n▾ Show less\n\nreply"
+                             (claude-reader-test--visible)))
+      (goto-char (claude-reader-test--find "line 20"))
+      (claude-reader-toggle-prompt)
+      (should (equal (claude-reader-test--visible) folded))
+      (should-not (invisible-p (point)))
+      (let ((button (point)))
+        (goto-char (point-max))
+        (push-button button))
+      (should (string-suffix-p "line 10" (buffer-substring (pos-bol) (point))))
+      (should (string-search "Show less" (claude-reader-test--visible)))
+      (should (equal (claude-reader-test--text) text)))))
+
+(ert-deftest claude-reader-test-long-line-folds ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil (make-string 1000 ?あ)))
+    (should (string-search (concat "\n" (make-string 400 ?あ) "\n▸ 15 more lines\n")
+                           (claude-reader-test--visible)))))
+
+(ert-deftest claude-reader-test-short-prompt-does-not-fold ()
+  (dolist (n '(1 10 11))
+    (claude-reader-test--with-reader
+        ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines n)))
+      (should-not (string-search "more lines" (claude-reader-test--visible)))))
+  (let ((claude-reader-prompt-max-lines nil))
+    (claude-reader-test--with-reader
+        ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 50)))
+      (should-not (string-search "more lines" (claude-reader-test--visible))))))
+
+(ert-deftest claude-reader-test-unfolded-prompt-stays ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 30) "10:00:00")
+       (claude-reader-test--reply "a1" "u1" "reply")
+       (claude-reader-test--prompt "u2" "a1" (claude-reader-test--lines 40) "10:01:00"))
+    (goto-char (point-min))
+    (claude-reader-toggle-prompt)
+    (claude-reader-test--add
+     (claude-reader-test--prompt "u3" "a1" (claude-reader-test--lines 50) "10:02:00"))
+    (dotimes (_ 2)
+      (should (string-search "\nline 30\n▾ Show less" (claude-reader-test--visible)))
+      (should (string-search "\n▸ 40 more lines" (claude-reader-test--visible)))
+      (claude-reader-refresh))))
+
+(ert-deftest claude-reader-test-fold-shows-prompt-start ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "first")
+       (claude-reader-test--prompt "u2" "u1" (claude-reader-test--lines 200))
+       (claude-reader-test--reply "a1" "u2" (claude-reader-test--lines 50)))
+    (goto-char (claude-reader-test--find "line 100"))
+    (claude-reader-toggle-prompt)
+    (set-window-start nil (claude-reader-test--find "line 95"))
+    (goto-char (claude-reader-test--find "line 100"))
+    (claude-reader-toggle-prompt)
+    (should (= (window-start) (caar claude-reader--prompts)))))
+
+(ert-deftest claude-reader-test-fold-leaves-following-window ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 60)))
+    (goto-char (point-min))
+    (claude-reader-toggle-prompt)
+    (let ((other (split-window))
+          (start (claude-reader-test--find "line 55")))
+      (set-window-start other start)
+      (set-window-point other (point-max))
+      (claude-reader-toggle-prompt)
+      (should (= (window-start other) start))
+      (should (= (window-point other) (point-max))))))
+
+(ert-deftest claude-reader-test-click-in-other-window ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 60)))
+    (let ((window (selected-window))
+          (button (claude-reader-test--find "…")))
+      (goto-char (point-max))
+      (select-window (split-window))
+      (switch-to-buffer (get-buffer-create "*scratch*"))
+      (execute-kbd-macro (vector `(mouse-2 (,window ,button (0 . 0) 0 nil ,button))))
+      (should (string-search "Show less" (with-current-buffer reader
+                                           (claude-reader-test--visible))))
+      (should (< (window-point window) button)))))
+
+(ert-deftest claude-reader-test-search-unfolds ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 30)))
+    (goto-char (point-min))
+    (execute-kbd-macro (kbd "C-s l i n e SPC 2 5 RET"))
+    (should (looking-back "line 25" (pos-bol)))
+    (should (string-search "▾ Show less" (claude-reader-test--visible)))))
+
+(ert-deftest claude-reader-test-tab-folds ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 30))
+       (claude-reader-test--reply "a1" "u1" "https://a.example/"))
+    (dolist (keys '("TAB" "C-e TAB"))
+      (dolist (string '("❯" "line 10" "…"))
+        (ert-info ((format "%s on %s" keys string))
+          (goto-char (claude-reader-test--find string))
+          (execute-kbd-macro (kbd keys))
+          (should (string-search "Show less" (claude-reader-test--visible)))
+          (should (<= (point) (claude-reader-test--find "\nline 11")))
+          (goto-char (claude-reader-test--find "line 20"))
+          (execute-kbd-macro (kbd "TAB"))
+          (should (string-search "more lines" (claude-reader-test--visible)))
+          (execute-kbd-macro (kbd "TAB TAB"))
+          (should (string-search "more lines" (claude-reader-test--visible))))))))
+
+(ert-deftest claude-reader-test-tab-on-links-and-headings ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt
+        "u1" nil (concat "# Head\nhttps://a.example/\n" (claude-reader-test--lines 30)))
+       (claude-reader-test--reply "a1" "u1" "# Title\n\nhttps://b.example/"))
+    (goto-char (claude-reader-test--find "https://a"))
+    (execute-kbd-macro (kbd "TAB"))
+    (should (looking-at-p "https://b"))
+    (dolist (key '("TAB" "<backtab>"))
+      (let ((bindings (mapcar (lambda (string)
+                                (goto-char (claude-reader-test--find string))
+                                (key-binding (kbd key)))
+                              '("Head" "Title"))))
+        (should (car bindings))
+        (should (eq (car bindings) (cadr bindings)))))))
+
+(ert-deftest claude-reader-test-tab-skips-hidden-links ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt
+        "u1" nil (concat "https://a.example/\n" (claude-reader-test--lines 20)
+                         "\nhttps://c.example/\nhttps://d.example/"))
+       (claude-reader-test--reply
+        "a1" "u1" "[`code`](https://e.example/) https://b.example/"))
+    (goto-char (claude-reader-test--find "https://a"))
+    ;; This link starts with hidden markup.
+    (execute-kbd-macro (kbd "TAB"))
+    (should (<= (claude-reader-test--find "[`code") (point)
+                (claude-reader-test--find "code`")))
+    (execute-kbd-macro (kbd "TAB"))
+    (should (looking-at-p "https://b"))
+    (execute-kbd-macro (kbd "<backtab> <backtab>"))
+    (should (looking-at-p "https://a"))
+    (claude-reader-toggle-prompt)
+    (goto-char (claude-reader-test--find "https://a"))
+    (execute-kbd-macro (kbd "TAB"))
+    (should (looking-at-p "https://c"))))
+
+(ert-deftest claude-reader-test-tab-with-only-hidden-links ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt
+        "u1" nil (concat (claude-reader-test--lines 20)
+                         "\nhttps://c.example/\nhttps://d.example/")))
+    (goto-char (point-min))
+    (should-error (claude-reader-next-button 1) :type 'user-error)
+    (should (bobp))))
+
+(ert-deftest claude-reader-test-links-in-long-prompt ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt
+        "u1" nil (concat "https://a.example/x and [label](https://b.example/y)\n"
+                         (claude-reader-test--lines 30))))
+    (let* ((opened nil)
+           (browse-url-browser-function (lambda (url &rest _) (push url opened))))
+      (dolist (string '("https://a" "label"))
+        (let* ((pos (claude-reader-test--find string))
+               (posn (list (selected-window) pos '(0 . 0) 0 nil pos)))
+          (goto-char pos)
+          ;; Emacs then turns a click of mouse-1 into mouse-2.
+          (should (mouse-on-link-p pos))
+          (execute-kbd-macro (kbd "RET"))
+          (execute-kbd-macro (vector `(mouse-2 ,posn)))))
+      (should (equal (nreverse opened)
+                     '("https://a.example/x" "https://a.example/x"
+                       "https://b.example/y" "https://b.example/y"))))))
+
+(ert-deftest claude-reader-test-fold-with-table-any-width ()
+  (cl-letf* ((width 100)
+             ((symbol-function 'window-body-width) (lambda (&rest _) width))
+             (row (concat "| x | " (string-join (make-list 40 "word") " ") " |\n")))
+    (pcase-dolist (`(,rows . ,hidden) '((2 . nil) (30 . 22)))
+      (claude-reader-test--with-reader
+          ((claude-reader-test--prompt
+            "u1" nil (concat "| a | b |\n|-|-|\n"
+                             (string-join (make-list rows row)))))
+        (dolist (w '(100 30 100))
+          (setq width w)
+          (claude-reader--wrap-tables (selected-window))
+          (font-lock-ensure)
+          (let ((lines (split-string (claude-reader-test--visible) "\n")))
+            (if hidden
+                (should (equal (nth 11 lines) (format "▸ %d more lines" hidden)))
+              (should-not (seq-some (lambda (line) (string-search "more lines" line))
+                                    lines)))))))))
+
+(ert-deftest claude-reader-test-fold-keeps-blocks-apart ()
+  (dolist (end '("text" "- item" "> quote" "```\ncode\n```" "```\nopen"
+                 "| a |\n|-|\n| b |" "<div>a</div>" "---"))
+    (ert-info (end :prefix "Last block: ")
+      (claude-reader-test--with-reader
+          ((claude-reader-test--prompt
+            "u1" nil (concat (claude-reader-test--lines 20) "\n\n" end)))
+        (let ((paragraph (treesit-parent-until
+                          (treesit-node-at (claude-reader-test--find "…") 'markdown)
+                          "\\`paragraph\\'")))
+          (should (equal (string-trim (treesit-node-text paragraph t)) "…")))))))
+
 ;;; Branches
 
 (ert-deftest claude-reader-test-branch-replaces-rest ()
