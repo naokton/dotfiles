@@ -39,12 +39,13 @@
    "user" uuid parent time
    `(message . ((content . ,(format "<command-name>%s</command-name>" name))))))
 
-(defun claude-reader-test--queued (uuid parent text &optional time mode)
-  "Return TEXT queued while Claude worked, with the commandMode MODE."
+(defun claude-reader-test--queued (uuid parent text &optional time mode origin)
+  "Return TEXT queued while Claude worked, with the commandMode MODE and ORIGIN."
   (claude-reader-test--entry
    "attachment" uuid parent time
    `(attachment . ((type . "queued_command") (commandMode . ,(or mode "prompt"))
-                   (prompt . ,text)))))
+                   (prompt . ,text)
+                   ,@(and origin `((origin . ,origin)))))))
 
 (defun claude-reader-test--notified (uuid parent text &optional time)
   (claude-reader-test--entry "user" uuid parent time
@@ -840,6 +841,86 @@ META is what its .meta.json has, and ENTRIES its messages."
           (setq width w)
           (claude-reader--wrap-tables (selected-window))
           (should (equal (claude-reader-test--visible) folded)))))))
+
+(defconst claude-reader-test--pointer
+  "This agent's report was delivered to you as a message from \"x1\"."
+  "What stands for the report of a subagent that handed it back.")
+
+(defun claude-reader-test--handback (report)
+  "Return the origin of the message in which the subagent x1 hands back REPORT."
+  `((kind . "peer") (from . "x1") (name . "Explore") (handback . t)
+    (handbackReportText . ,report)))
+
+(ert-deftest claude-reader-test-handed-back-report ()
+  "A report that came as a message shows once, however Claude got it."
+  (let* ((origin (claude-reader-test--handback "the report"))
+         (queued (claude-reader-test--queued "u2" "u1" "wrapped" nil nil origin))
+         (idle (claude-reader-test--entry
+                "user" "u2" "u1" nil `(origin . ,origin) '(isMeta . t)
+                '(message . ((content . "wrapped")))))
+         (notified (claude-reader-test--notified
+                    "u3" "u2" (claude-reader-test--notification
+                               claude-reader-test--pointer)))
+         (waited (claude-reader-test--agent-result
+                  "u3" "u2" "x1" claude-reader-test--pointer)))
+    (dolist (entries (list (list queued notified) (list idle notified)
+                           (list waited queued)))
+      (claude-reader-test--with-reader
+          ((claude-reader-test--prompt "u1" nil "Go") (car entries) (cadr entries))
+        (let ((shown (claude-reader-test--visible)))
+          (should (string-search "\n↳ Agent \"Explore\" finished · ▸ Show reply · Open conversation\n"
+                                 shown))
+          (should (= (cl-count ?↳ shown) 1)))
+        (goto-char (claude-reader-test--find "Agent"))
+        (execute-kbd-macro (kbd "TAB"))
+        (should (claude-reader-test--shown-p "the report"))))))
+
+(ert-deftest claude-reader-test-handed-back-report-in-body ()
+  "A report that is only in its message shows without the message's indent."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--queued
+        "u2" "u1" "wrapped" nil nil
+        '((kind . "peer") (from . "x1") (name . "Explore") (handback . t)
+          (body . "A preamble. The report follows:\n  ```\n  a\n    b\n  ```"))))
+    (should (claude-reader-test--shown-p "\na\n  b\n"))
+    (should-not (claude-reader-test--shown-p "preamble"))))
+
+(ert-deftest claude-reader-test-handed-back-report-not-found ()
+  "A subagent whose report is not found still has its conversation to open."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--queued
+        "u2" "u1" "wrapped" nil nil
+        '((kind . "peer") (from . "x1") (name . "Explore") (handback . t)
+          (body . "In a form not known."))))
+    (should (string-search "\n↳ Agent \"Explore\" finished · Open conversation\n"
+                           (claude-reader-test--visible)))))
+
+(ert-deftest claude-reader-test-handed-back-report-starts-no-work ()
+  "A report that comes during work leaves the recorded duration of its turn."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--command "u1" nil "/theme" "10:00:00")
+       (claude-reader-test--queued
+        "u2" "u1" "wrapped" "10:09:00" nil (claude-reader-test--handback "r"))
+       (claude-reader-test--done "d1" "u2" "10:10:00" 120000))
+    (should (string-search "· 2m" (claude-reader-test--text)))))
+
+(ert-deftest claude-reader-test-agent-conversation-ends-with-report ()
+  "A subagent's conversation shows the report that it handed back."
+  (claude-reader-test--with-reader ((claude-reader-test--prompt "u1" nil "Go"))
+    (claude-reader-test--with-agent "x1" '((description . "Look"))
+        ((claude-reader-test--prompt "s1" nil "Do it")
+         (claude-reader-test--entry
+          "assistant" "s2" "s1" nil
+          '(message . ((content . [((type . "tool_use") (name . "SubagentHandback")
+                                    (input . ((message . "the report"))))])))))
+      (claude-reader-test--add
+       (claude-reader-test--agent-result "r1" "u1" "x1" "reply"))
+      (goto-char (claude-reader-test--find "Agent"))
+      (claude-reader-open-agent)
+      (should (claude-reader-test--shown-p "the report"))
+      (should-not (claude-reader-test--shown-p "SubagentHandback")))))
 
 (ert-deftest claude-reader-test-open-agent ()
   "A subagent's conversation opens in a reader of its own, and follows it."

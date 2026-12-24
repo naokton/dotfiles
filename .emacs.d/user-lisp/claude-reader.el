@@ -17,7 +17,9 @@
 ;; Claude Code reports to the terminal, as ghostel's does.
 ;;
 ;; A subagent's messages are in a transcript of its own, SESSION/subagents/
-;; agent-ID.jsonl next to the session's.
+;; agent-ID.jsonl next to the session's.  A subagent that hands its report
+;; back sends it as a message of its own, and the tool result or task
+;; notification of that subagent only points to the message.
 ;;
 ;; .claude/statusline-command.sh of the dotfiles repository saves the current
 ;; model and effort, for the header line, in ~/.cache/claude-reader/SESSION-ID.
@@ -367,8 +369,40 @@ harness messages such as <local-command-stdout> are not the user's."
   (string-replace "&amp;" "&"
                   (string-replace "&gt;" ">" (string-replace "&lt;" "<" text))))
 
+(defun claude-reader--handed-back-p (reply)
+  "Return non-nil if REPLY only says that the report came as a message."
+  (string-prefix-p "This agent's report was delivered to you as a message from"
+                   reply))
+
+(defun claude-reader--finished (id type)
+  "Return the line that says the subagent ID, of TYPE, finished."
+  (format "Agent \"%s\" finished"
+          (or (claude-reader--agent-info id 'description) type)))
+
+(defun claude-reader--handback-report (origin)
+  "Return the report that ORIGIN's message hands back, or nil."
+  (or (alist-get 'handbackReportText origin)
+      ;; Claude Code 2.1.296 has it only in the message, indented.
+      (when-let* ((body (alist-get 'body origin))
+                  (head "The report follows:\n")
+                  (beg (string-search head body)))
+        (replace-regexp-in-string "^  " ""
+                                  (substring body (+ beg (length head)))))))
+
+(defun claude-reader--handback (origin time role)
+  "Return the event part for ORIGIN's message if it hands back a report.
+The message came at TIME, and ROLE is as `claude-reader--entry-parts' says."
+  (when-let* (((alist-get 'handback origin))
+              (id (alist-get 'from origin)))
+    (list 'event (claude-reader--finished id (alist-get 'name origin))
+          nil time role
+          ;; Without the report, the conversation can still be opened.
+          (cons id (string-trim (or (claude-reader--handback-report origin)
+                                    ""))))))
+
 (defun claude-reader--notification (text time)
-  "Return the event part for a task notification TEXT that came at TIME."
+  "Return the event part for a task notification TEXT that came at TIME.
+Return nil for one whose report came as a message."
   (let* ((field (lambda (tag)
                   (when-let* ((open (format "<%s>" tag))
                               (beg (string-search open text))
@@ -377,25 +411,27 @@ harness messages such as <local-command-stdout> are not the user's."
                      (substring text (+ beg (length open)) end)))))
          (id (funcall field "task-id"))
          (reply (string-trim (or (funcall field "result") ""))))
-    (list 'event (or (funcall field "summary") "Background task update")
-          nil time nil
-          ;; A subagent that failed may have no reply, and a background
-          ;; command has an id too.
-          (when (and id (or (not (string-empty-p reply))
-                            (file-exists-p (claude-reader--agent-file id ".jsonl"))))
-            (cons id reply)))))
+    (unless (claude-reader--handed-back-p reply)
+      (list 'event (or (funcall field "summary") "Background task update")
+            nil time nil
+            ;; A subagent that failed may have no reply, and a background
+            ;; command has an id too.
+            (when (and id (or (not (string-empty-p reply))
+                              (file-exists-p
+                               (claude-reader--agent-file id ".jsonl"))))
+              (cons id reply))))))
 
 (defun claude-reader--agent-result (result time)
   "Return the event part for RESULT, a toolUseResult, if it is a subagent's."
   (when-let* (((consp result))
               ((equal (alist-get 'status result) "completed"))
-              (id (alist-get 'agentId result)))
-    (list 'event
-          (format "Agent \"%s\" finished" (or (claude-reader--agent-info id 'description)
-                                              (alist-get 'agentType result)))
-          nil time 'result
-          (cons id (string-trim (mapconcat (lambda (b) (or (alist-get 'text b) ""))
-                                           (alist-get 'content result) "\n"))))))
+              (id (alist-get 'agentId result))
+              (reply (string-trim
+                      (mapconcat (lambda (b) (or (alist-get 'text b) ""))
+                                 (alist-get 'content result) "\n")))
+              ((not (claude-reader--handed-back-p reply))))
+    (list 'event (claude-reader--finished id (alist-get 'agentType result))
+          nil time 'result (cons id reply))))
 
 (defun claude-reader--entry-parts (entry)
   "Return the parts of transcript ENTRY to show, as (KIND TEXT) lists.
@@ -404,8 +440,9 @@ time the user sent it, and ROLE is command as `claude-reader--prompt'
 says, queued for one sent while Claude was working, or nil.  A turn's end
 has its TIME too: (done MILLISECONDS nil TIME).  An event's is
 \(event TEXT nil TIME ROLE REPORT): REPORT is (AGENT-ID . REPLY) or nil,
-and ROLE is result if Claude waited for the subagent.  Any other event
-starts a turn, as a prompt does.  An interrupt, (interrupted nil nil TIME),
+and ROLE is result for a report that starts no turn: one that Claude
+waited for, or one handed back while it worked.  Any other event starts a
+turn, as a prompt does.  An interrupt, (interrupted nil nil TIME),
 ends a turn that the user stopped, which has no end of its own."
   (let* ((content (alist-get 'content (alist-get 'message entry)))
          (time (alist-get 'timestamp entry))
@@ -415,11 +452,14 @@ ends a turn that the user stopped, which has no end of its own."
       ;; A subagent's report or a background task's notification, which
       ;; starts a turn as a prompt does.
       ("peer"
-       (list (list 'event (format "Report from the %s agent"
-                                  (or (alist-get 'name origin) ""))
-                   nil time)))
+       (list (or (claude-reader--handback origin time nil)
+                 (list 'event (format "Report from the %s agent"
+                                      (or (alist-get 'name origin) ""))
+                       nil time))))
       ("task-notification"
-       (list (claude-reader--notification (if (stringp content) content "") time)))
+       (when-let* ((event (claude-reader--notification
+                           (if (stringp content) content "") time)))
+         (list event)))
       ((guard (or (claude-reader--other-thread-p entry)
                   (alist-get 'isMeta entry)
                   (alist-get 'isCompactSummary entry))))
@@ -440,19 +480,23 @@ ends a turn that the user stopped, which has no end of its own."
          ;; A message the user sent while Claude was working.
          ("attachment"
           (let* ((attachment (alist-get 'attachment entry))
-                 (kind (alist-get 'kind (alist-get 'origin attachment)))
+                 (origin (alist-get 'origin attachment))
+                 (kind (alist-get 'kind origin))
                  (prompt (alist-get 'prompt attachment))
                  (human (and (equal (alist-get 'commandMode attachment) "prompt")
                              (member kind '(nil "human")))))
             (when-let* (((equal (alist-get 'type attachment) "queued_command"))
-                        (part (if (and (equal (alist-get 'commandMode attachment)
-                                              "task-notification")
-                                       (stringp prompt))
-                                  ;; Of these, show only subagents' reports.
-                                  (let ((event (claude-reader--notification
-                                                prompt time)))
-                                    (and (nth 5 event) event))
-                                (claude-reader--prompt prompt time human 'queued))))
+                        (part (cond
+                               ((claude-reader--handback origin time 'result))
+                               ((and (equal (alist-get 'commandMode attachment)
+                                            "task-notification")
+                                     (stringp prompt))
+                                ;; Of these, show only subagents' reports.
+                                (let ((event (claude-reader--notification
+                                              prompt time)))
+                                  (and (nth 5 event) event)))
+                               (t (claude-reader--prompt
+                                   prompt time human 'queued)))))
               (list part))))
          ("assistant"
           (seq-keep
@@ -467,8 +511,14 @@ ends a turn that the user stopped, which has no end of its own."
                                              ""))))
                   (unless (string-empty-p text) (list 'text text))))
                ("tool_use"
-                (when claude-reader-show-tools
-                  (list 'tool (claude-reader--tool-summary block))))))
+                (cond
+                 ;; A subagent's report, which its conversation ends with.
+                 ((equal (alist-get 'name block) "SubagentHandback")
+                  (when-let* ((report (alist-get 'message
+                                                 (alist-get 'input block))))
+                    (list 'text (string-trim report))))
+                 (claude-reader-show-tools
+                  (list 'tool (claude-reader--tool-summary block)))))))
            (and (listp content) content)))
          ;; The end of a turn.
          ("system"
