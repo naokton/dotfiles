@@ -379,6 +379,29 @@
       (should (string-suffix-p " Question" (nth 0 labels)))
       (should (equal (string-trim (nth 1 labels)) "It is done. · 30s")))))
 
+;;; Clicks
+
+(ert-deftest claude-reader-test-click-after-hidden-text ()
+  "A click after hidden text puts point there, wherever point was before.
+C-a or M-m then stays on the line."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Prompt")
+       (claude-reader-test--reply
+        "a1" "u1" "# Heading\n\n**Bold** line\n\n- **Item** ends **so**\n\nend"))
+    (pcase-dolist (`(,text ,hidden) '(("Prompt" "\n") ("Heading" "# ") ("Bold" "**")
+                                      ("Item" "**") ("\n\nend" "**")))
+      (let* ((pos (claude-reader-test--find text))
+             (posn (list (selected-window) pos '(0 . 0) 0 nil pos))
+             (bol (save-excursion (goto-char (- pos (length hidden))) (pos-bol))))
+        (dolist (from (list (point-min) (point-max)))
+          (dolist (key '("C-a" "M-m"))
+            (goto-char from)
+            ;; Run the command loop, which adjusts point after each command.
+            (execute-kbd-macro (vector `(down-mouse-1 ,posn) `(mouse-1 ,posn 1)))
+            (should (equal (list text from (point)) (list text from pos)))
+            (execute-kbd-macro (kbd key))
+            (should (<= bol (point) pos))))))))
+
 ;;; Folding
 
 (defun claude-reader-test--lines (n)
