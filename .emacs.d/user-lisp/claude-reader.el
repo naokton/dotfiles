@@ -956,6 +956,8 @@ the reader, the narrowest counts."
                 ;; part, and insert first, so that markers at END stay there.
                 (goto-char (1+ beg))
                 (insert (substring table 1))
+                (put-text-property beg (point) 'claude-reader-uuid
+                                   (get-text-property beg 'claude-reader-uuid))
                 (delete-char (- end beg 1))
                 (claude-reader--make-links beg (point))))))
         ;; A fold that starts in a table lost its place.
@@ -1168,9 +1170,10 @@ KEY is what `claude-reader--unfolded' has for it."
       (claude-reader--toggle-fold fold)
     (markdown-ts-outline-cycle)))
 
-(defun claude-reader--folded-p (pos)
+(defun claude-reader--closed-fold (pos)
+  "Return the fold that hides POS, or nil."
   ;; Not `invisible-p': many links start with hidden markup.
-  (seq-some (lambda (ov)
+  (seq-find (lambda (ov)
               (and (overlay-get ov 'claude-reader-button)
                    (overlay-get ov 'invisible)))
             (overlays-at pos)))
@@ -1185,7 +1188,7 @@ KEY is what `claude-reader--unfolded' has for it."
           (step (if (< n 0) -1 1))
           (first nil))
       (forward-button step t t)
-      (while (claude-reader--folded-p (point))
+      (while (claude-reader--closed-fold (point))
         (when (eql (point) first)
           (goto-char start)
           (user-error "No other button"))
@@ -1203,7 +1206,7 @@ Labels left in TEXT would be Markdown links without a target.  TIME, the
 ISO 8601 time it was sent, is shown dimmed above the prompt, as a
 paragraph of its own: a first line of `---' would make it a heading.
 The empty line that this takes is hidden.
-Record the prompt in `claude-reader--prompts'."
+Record the prompt in `claude-reader--prompts', and return where TEXT starts."
   (let ((labels nil)
         (beg (point))
         (clock (and time (format-time-string "%H:%M" (date-to-time time)))))
@@ -1230,15 +1233,16 @@ Record the prompt in `claude-reader--prompts'."
       (overlay-put (make-overlay text-start (point)) 'face 'claude-reader-prompt)
       ;; TAB works on the images too.
       (when fold
-        (claude-reader--set-fold-part fold beg)))
-    (push (list (copy-marker beg)
-                (truncate-string-to-width
-                 (if (string-empty-p text)
-                     (string-join labels " ")
-                   (string-clean-whitespace text))
-                 claude-reader-toc-width nil nil "…")
-                clock)
-          claude-reader--prompts)))
+        (claude-reader--set-fold-part fold beg))
+      (push (list (copy-marker beg)
+                  (truncate-string-to-width
+                   (if (string-empty-p text)
+                       (string-join labels " ")
+                     (string-clean-whitespace text))
+                   claude-reader-toc-width nil nil "…")
+                  clock)
+            claude-reader--prompts)
+      text-start)))
 
 (defun claude-reader--reply-label (text)
   "Return the table of contents entry of Claude's reply TEXT.
@@ -1363,7 +1367,8 @@ MS is a done turn's own duration in milliseconds, and TIME when it ended."
   "Insert the part TEXT of KIND at the end of the buffer.
 IMAGES are a prompt's pasted images.  TIME is when a prompt was sent, an
 event came or a turn ended; a done turn's TEXT is its duration in
-milliseconds.  ROLE and REPORT are as `claude-reader--entry-parts' says."
+milliseconds.  ROLE and REPORT are as `claude-reader--entry-parts' says.
+Return where the text of a prompt or reply starts, or nil for other kinds."
   (goto-char (point-max))
   (when (and (memq kind '(prompt event)) (not (memq role '(command result))))
     (if (and (eq kind 'event) (eq claude-reader--last-kind 'done))
@@ -1390,20 +1395,23 @@ milliseconds.  ROLE and REPORT are as `claude-reader--entry-parts' says."
          (insert "* * *\n\n"))
         ((not (and (eq kind 'tool) (eq claude-reader--last-kind 'tool)))
          (insert "\n")))
-  (let ((beg (point)))
-    (pcase kind
-      ((or 'tool 'event)
-       (insert (if (eq kind 'tool) "- " "↳ ") text)
-       (if report
-           (claude-reader--insert-report beg report time)
-         (claude-reader--end-plain-line beg)))
-      ((or 'done 'interrupted) (claude-reader--insert-end kind text time))
-      ('prompt (claude-reader--insert-prompt text images time))
-      (_ (claude-reader--insert-markdown text)
-         ;; On the first character only, so each reply has its own mark.
-         (put-text-property beg (1+ beg) 'claude-reader-reply
-                            (claude-reader--reply-label text)))))
-  (setq claude-reader--last-kind kind))
+  (prog1
+      (let ((beg (point)))
+        (pcase kind
+          ((or 'tool 'event)
+           (insert (if (eq kind 'tool) "- " "↳ ") text)
+           (if report
+               (claude-reader--insert-report beg report time)
+             (claude-reader--end-plain-line beg))
+           nil)
+          ((or 'done 'interrupted) (claude-reader--insert-end kind text time) nil)
+          ('prompt (claude-reader--insert-prompt text images time))
+          (_ (claude-reader--insert-markdown text)
+             ;; On the first character only, so each reply has its own mark.
+             (put-text-property beg (1+ beg) 'claude-reader-reply
+                                (claude-reader--reply-label text))
+             beg)))
+    (setq claude-reader--last-kind kind)))
 
 ;; The transcript is a tree: each entry names its parent.  When the user
 ;; edits a prompt or rewinds, the new prompt's parent is an earlier
@@ -1466,7 +1474,9 @@ next read starts after it."
                   (or (claude-reader--entry-model entry)
                       claude-reader--turn-model))
             (dolist (part (claude-reader--entry-parts entry))
-              (apply #'claude-reader--insert-part part)))
+              (when-let* ((beg (apply #'claude-reader--insert-part part)))
+                (put-text-property beg (point-max) 'claude-reader-uuid
+                                   (alist-get 'uuid entry)))))
         (error
          (claude-reader--truncate (min end (point-max)))
          (message "claude-reader: skipped a transcript entry: %S" err))))))
@@ -1643,6 +1653,25 @@ without the branches left, and keep the windows where they are."
            ;; only until the new one has a message.
            ((claude-reader--past-reader transcript))
            (t (claude-reader--transcript-buffer transcript title directory))))))
+
+(defun claude-reader-goto-message (uuid words)
+  "Move to the first of WORDS in the message UUID, or else to its start.
+Return nil if the reader does not show the message."
+  (when-let* ((match (save-excursion
+                       (goto-char (point-min))
+                       (text-property-search-forward 'claude-reader-uuid uuid #'equal)))
+              (end (prop-match-end match)))
+    (let ((case-fold-search (claude-reader--ignore-case-p words)))
+      (goto-char (prop-match-beginning match))
+      (when (re-search-forward (regexp-opt words) end t)
+        (when-let* ((fold (claude-reader--closed-fold (1- (match-end 0)))))
+          (claude-reader--set-fold fold nil))
+        (goto-char (match-beginning 0)))
+      (recenter)
+      t)))
+
+(defun claude-reader--ignore-case-p (words)
+  (seq-every-p (lambda (word) (isearch-no-upper-case-p word nil)) words))
 
 ;;;###autoload
 (defun claude-reader-toggle ()

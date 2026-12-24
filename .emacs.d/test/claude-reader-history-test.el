@@ -15,7 +15,8 @@
 NAME is relative to the projects directory, and AGE in seconds."
   (declare (indent 1) (debug t))
   `(let* ((claude-reader-directory
-           (file-name-as-directory (make-temp-file "claude-reader-history" t))))
+           (file-name-as-directory (make-temp-file "claude-reader-history" t)))
+          (claude-reader-history--shown (make-hash-table :test #'equal)))
      (unwind-protect
          (progn
            (pcase-dolist (`(,name ,age . ,lines) ,files)
@@ -42,6 +43,13 @@ NAME is relative to the projects directory, and AGE in seconds."
 (defun claude-reader-history-test--directory (directory)
   "Return the first entry of a session started in DIRECTORY."
   (claude-reader-test--entry "attachment" "a" nil nil `(cwd . ,directory)))
+
+(defun claude-reader-history-test--texts (&rest words)
+  (mapcar (lambda (match) (nth 3 match))
+          (claude-reader-history--search-files
+           (mapcar (lambda (session) (plist-get session :file))
+                   (claude-reader-history--sessions))
+           words)))
 
 (ert-deftest claude-reader-history-test-sessions ()
   "Sessions are listed newest first, with a name before other titles."
@@ -73,6 +81,170 @@ NAME is relative to the projects directory, and AGE in seconds."
                            (claude-reader-history--sessions))
                    '(("new" "two lines") ("old" "名前"))))))
 
+(ert-deftest claude-reader-history-test-search-messages-only ()
+  "Only what the user and Claude wrote matches, with all the words."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl" 1
+                  (claude-reader-history-test--directory "/w/needle")
+                  (claude-reader-history-test--line
+                   '(type . "api-request-blob")
+                   '(message . ((role . "user") (content . "needle in a request"))))
+                  (claude-reader-test--prompt "1" "a" "A needle と \"引用\"")
+                  (claude-reader-test--tool "2" "1" "needle in a tool")
+                  (claude-reader-test--entry
+                   "user" "3" "2" nil
+                   '(message . ((content . [((type . "tool_result") (tool_use_id . "t")
+                                             (content . "needle in a result"))]))))
+                  (claude-reader-test--reply "4" "3" "Found the Needle")))
+    (should (equal (claude-reader-history-test--texts "needle")
+                   '("A needle と \"引用\"" "Found the Needle")))
+    (should (equal (claude-reader-history-test--texts "Needle") '("Found the Needle")))
+    (should (equal (claude-reader-history-test--texts "\"引用\"" "needle")
+                   '("A needle と \"引用\"")))
+    (should-not (claude-reader-history-test--texts "needle" "content"))))
+
+(ert-deftest claude-reader-history-test-search-skips-branches-left ()
+  "A message left by editing a prompt is not found."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl" 1
+                  (claude-reader-history-test--directory "/w")
+                  (claude-reader-test--prompt "1" "a" "first needle")
+                  (claude-reader-test--reply "2" "1" "ok")
+                  (claude-reader-test--prompt "3" "2" "left needle")
+                  (claude-reader-test--reply "4" "3" "ok")
+                  (claude-reader-test--prompt "5" "2" "new needle")))
+    (should (equal (claude-reader-history-test--texts "needle")
+                   '("first needle" "new needle")))))
+
+(ert-deftest claude-reader-history-test-nul-bytes ()
+  "A transcript with NUL bytes, as after a crash, is listed and searched."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl" 1
+                  (claude-reader-history-test--directory "/w")
+                  (claude-reader-test--prompt "1" "a" "one needle")
+                  (concat (make-string 200 0) "\n")
+                  (claude-reader-test--prompt "2" "1" "two needle")))
+    (should (equal (claude-reader-history-test--texts "needle")
+                   '("one needle" "two needle")))))
+
+(ert-deftest claude-reader-history-test-search-order ()
+  "Matches follow the order of the files searched."
+  (claude-reader-history-test--with-files
+      (mapcar (lambda (i)
+                (list (format "-w/%02d.jsonl" i) i
+                      (claude-reader-history-test--directory "/w")
+                      (claude-reader-test--prompt "1" "a" (format "needle %d a" i))
+                      (claude-reader-test--reply "2" "1" (format "needle %d b" i))))
+              (number-sequence 1 12))
+    (should (equal (claude-reader-history-test--texts "needle")
+                   (mapcan (lambda (i) (list (format "needle %d a" i)
+                                             (format "needle %d b" i)))
+                           (number-sequence 1 12))))))
+
+(ert-deftest claude-reader-history-test-match-line ()
+  "The line shows the part of the message around the first word."
+  (should (equal (substring-no-properties
+                  (claude-reader-history--match-line
+                   'text (concat (make-string 50 ?a) "\n" (make-string 29 ?b) "needle") '("needle")))
+                 (concat "● …" (make-string 29 ?b) "needle"))))
+
+(ert-deftest claude-reader-history-test-open-and-go-to-message ()
+  "A session opens without a terminal, at the message, and only once."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl" 1
+                  (claude-reader-history-test--directory temporary-file-directory)
+                  (claude-reader-test--prompt "1" "a" "one needle")
+                  (claude-reader-test--reply "2" "1" "text\n\nanother **needle**")
+                  (claude-reader-test--reply "3" "2" "| h |\n|---|\n| cell |")
+                  (claude-reader-test--prompt "4" "3" "last")))
+    (save-window-excursion
+      (let ((session (car (claude-reader-history--sessions))))
+        (claude-reader-history--open session)
+        (should (derived-mode-p 'claude-reader-mode))
+        (should (equal default-directory (file-name-as-directory temporary-file-directory)))
+        (should (eobp))
+        (should (claude-reader-goto-message "2" '("needle")))
+        (should (looking-at "needle\\*\\*"))
+        (should (claude-reader-goto-message "2" '("absent")))
+        (should (looking-at "text"))
+        (should (claude-reader-goto-message "3" '("cell")))
+        (should (looking-at "cell"))
+        (should-not (claude-reader-goto-message "9" '("needle")))
+        (let ((reader (current-buffer)))
+          (claude-reader-history--open session)
+          (should (eq reader (current-buffer))))
+        (should-error (claude-reader-terminal) :type 'user-error)))))
+
+(ert-deftest claude-reader-history-test-go-to-message-in-wide-table ()
+  "Point stays on a match in a table that is wrapped to fit the window."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl" 1
+                  (claude-reader-history-test--directory "/w")
+                  (claude-reader-test--prompt "1" "a" "one")
+                  (claude-reader-test--reply
+                   "2" "1" (format "| h | i |\n|---|---|\n| %s | needle |\n\nafter"
+                                   (string-join (make-list 60 "word") " ")))))
+    (save-window-excursion
+      ;; Redisplay first sets the margins, and then wraps the tables.
+      (cl-letf (((symbol-function 'redisplay)
+                 (lambda (&optional _)
+                   (set-window-margins nil 5 5)
+                   (claude-reader--wrap-tables (selected-window)))))
+        (claude-reader-history--open (car (claude-reader-history--sessions)))
+        (should (claude-reader-goto-message "2" '("needle")))
+        (redisplay)
+        (should (looking-at "needle"))))))
+
+(ert-deftest claude-reader-history-test-go-to-folded-message ()
+  "Going to a match unfolds its prompt only if the fold hides the match."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl" 1
+                  (claude-reader-history-test--directory "/w")
+                  (claude-reader-test--prompt
+                   "1" "a" (mapconcat (lambda (i) (format "line%d." i))
+                                      (number-sequence 1 30) "\n"))
+                  (claude-reader-test--reply "2" "1" "ok")))
+    (save-window-excursion
+      (claude-reader-history--open (car (claude-reader-history--sessions)))
+      (should (claude-reader-goto-message "1" '("line2.")))
+      (should (looking-at "line2\\."))
+      (should (claude-reader--closed-fold (save-excursion (search-forward "line20."))))
+      (should (claude-reader-goto-message "1" '("line20.")))
+      (should (looking-at "line20\\."))
+      (should-not (claude-reader--closed-fold (point)))
+      (claude-reader-refresh)
+      (should (claude-reader-goto-message "1" '("line20.")))
+      (should-not (claude-reader--closed-fold (point))))))
+
+(ert-deftest claude-reader-history-test-go-past-prompt-time ()
+  "Going to a match does not stop at the time above the prompt."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl" 1
+                  (claude-reader-history-test--directory "/w")
+                  (claude-reader-test--prompt "1" "a" "first 0 one")
+                  (claude-reader-test--prompt "2" "1" "second 0 two")))
+    (save-window-excursion
+      (claude-reader-history--open (car (claude-reader-history--sessions)))
+      (should (claude-reader-goto-message "1" '("0")))
+      (should (looking-at "0 one"))
+      (should (claude-reader-goto-message "2" '("0")))
+      (should (looking-at "0 two")))))
+
+(ert-deftest claude-reader-history-test-subagents ()
+  "Subagents' reports do not match, and do not stop the search."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl" 1
+                  (claude-reader-history-test--directory "/w")
+                  (claude-reader-test--prompt "1" "a" "one needle")
+                  (claude-reader-test--notified
+                   "2" "1" "<task-notification><task-id>x</task-id><summary>needle</summary></task-notification>")
+                  (claude-reader-test--entry
+                   "user" "3" "2" nil `(origin . ,(claude-reader-test--handback "needle"))
+                   '(message . ((content . "needle"))))
+                  (claude-reader-test--reply "4" "3" "two needle")))
+    (should (equal (claude-reader-history-test--texts "needle")
+                   '("one needle" "two needle")))))
+
 (ert-deftest claude-reader-history-test-subagent-has-no-terminal ()
   "A subagent's conversation cannot be resumed."
   (claude-reader-history-test--with-files
@@ -86,6 +258,21 @@ NAME is relative to the projects directory, and AGE in seconds."
       (claude-reader--show-agent "x")
       (should (equal claude-reader--agent-id "x"))
       (should-error (claude-reader-show-terminal) :type 'user-error))))
+
+(ert-deftest claude-reader-history-test-symlink ()
+  "Sessions are found when Claude Code's directory is a symlink."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl" 1
+                  (claude-reader-history-test--directory "/w")
+                  (claude-reader-test--prompt "1" "a" "needle")))
+    (let ((link (make-temp-name (expand-file-name "claude-link" temporary-file-directory))))
+      (make-symbolic-link (directory-file-name claude-reader-directory) link)
+      (unwind-protect
+          (let ((claude-reader-directory (file-name-as-directory link)))
+            (should (equal (claude-reader-history-test--texts "needle") '("needle")))
+            (should (equal (plist-get (car (claude-reader-history--sessions)) :file)
+                           (claude-reader--find-transcript "1"))))
+        (delete-file link)))))
 
 (ert-deftest claude-reader-history-test-links-without-ghostel ()
   "The functions that open links are there before a terminal loads ghostel."
