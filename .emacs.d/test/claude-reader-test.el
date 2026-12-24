@@ -7,7 +7,8 @@
 ;; repository's root, with the Emacs binary, not emacsclient:
 ;;
 ;;   emacs -Q --batch -L .emacs.d/user-lisp \
-;;     -l .emacs.d/test/claude-reader-test.el -f ert-run-tests-batch-and-exit
+;;     -l .emacs.d/test/claude-reader-test.el \
+;;     -l .emacs.d/test/claude-reader-history-test.el -f ert-run-tests-batch-and-exit
 ;;
 ;; This file is not in user-lisp, whose files Emacs loads at startup.
 
