@@ -85,7 +85,7 @@ render_rl() {
 weekly_budget() {
     [ -z "$1" ] && return
     local w s i budget=0
-    w=$(date -d @"$1" +%u)                   # weekday of the first slot = reset weekday
+    w=$(date -r "$1" +%u 2>/dev/null || date -d @"$1" +%u) # weekday of the first slot = reset weekday
     s=$(( (now - $1 + 7 * 86400) / 86400 ))  # index of the current slot
     for ((i = 0; i < 7; i++)); do
         (( (w - 1 + i) % 7 < 5 )) || continue
