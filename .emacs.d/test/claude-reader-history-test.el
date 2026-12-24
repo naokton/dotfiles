@@ -141,6 +141,38 @@ NAME is relative to the projects directory, and AGE in seconds."
                                              (format "needle %d b" i)))
                            (number-sequence 1 12))))))
 
+(ert-deftest claude-reader-history-test-search-forks ()
+  "Side questions' copies of a message are not listed, but other forks' are."
+  (claude-reader-history-test--with-files
+      (append
+       (mapcar (lambda (i)
+                 (list (format "-w/%d.jsonl" i) i
+                       (claude-reader-history-test--directory "/w")
+                       (claude-reader-test--prompt "1" "a" "needle")))
+               '(100 200))
+       (mapcar (lambda (i)
+                 (list (format "-w/fork%d.jsonl" i) i
+                       (claude-reader-history-test--directory "/w")
+                       (claude-reader-history-test--line
+                        '(type . "custom-title") '(customTitle . "btw: why?"))
+                       (claude-reader-test--prompt "1" "a" "needle")
+                       (claude-reader-test--prompt (format "q%d" i) "1" "why needle?")))
+               ;; More than are searched at a time.
+               (number-sequence 1 21)))
+    (let ((matches nil))
+      (cl-letf (((symbol-function 'consult--tofu-append) (lambda (line _) line)))
+        (claude-reader-history--search
+         (claude-reader-history--sessions) "needle"
+         (lambda (batch)
+           (dolist (match batch)
+             (pcase-let ((`(,session ,uuid . ,_)
+                          (get-text-property 0 'consult--candidate match)))
+               (push (list (file-name-base (plist-get session :file)) uuid) matches))))))
+      (should (equal (nreverse matches)
+                     (append '(("100" "1") ("200" "1"))
+                             (mapcar (lambda (i) (list (format "fork%d" i) (format "q%d" i)))
+                                     (number-sequence 1 21))))))))
+
 (ert-deftest claude-reader-history-test-match-line ()
   "The line shows the part of the message around the first word."
   (should (equal (substring-no-properties
