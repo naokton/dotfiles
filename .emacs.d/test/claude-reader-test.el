@@ -56,11 +56,13 @@
   (claude-reader-test--notified
    uuid parent (format "<summary>%s</summary>" summary) time))
 
-(defun claude-reader-test--reply (uuid parent text)
-  "Return Claude's reply TEXT."
+(defun claude-reader-test--reply (uuid parent text &optional model effort)
+  "Return Claude's reply TEXT, from MODEL at EFFORT."
   (claude-reader-test--entry
    "assistant" uuid parent nil
-   `(message . ((content . [((type . "text") (text . ,text))])))))
+   `(effort . ,(or effort :null))
+   `(message . ((model . ,(or model :null))
+                (content . [((type . "text") (text . ,text))])))))
 
 (defun claude-reader-test--tool (uuid parent description)
   "Return a Bash tool call with DESCRIPTION."
@@ -967,6 +969,68 @@ META is what its .meta.json has, and ENTRIES its messages."
        (claude-reader-test--prompt "u3" "u2" "again" "10:30:00")
        (claude-reader-test--done "d1" "u3" "10:30:05" 5000))
     (should (equal (claude-reader-test--ends) '("interrupted after 20s" "5s")))))
+
+;;; Models
+
+(ert-deftest claude-reader-test-model-name ()
+  (pcase-dolist (`(,id . ,name) '(("claude-opus-5-6" . "Opus 5.6")
+                                  ("claude-haiku-4-5-20251001" . "Haiku 4.5")
+                                  ("claude-sonnet-4-20250514" . "Sonnet 4")
+                                  ("claude-3-5-sonnet-20241022"
+                                   . "claude-3-5-sonnet-20241022")))
+    (should (equal (claude-reader--model-name id) name))))
+
+(ert-deftest claude-reader-test-turn-model ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "one")
+       (claude-reader-test--reply "a1" "u1" "first" "claude-opus-5-6" "high")
+       (claude-reader-test--reply "a2" "a1" "last" "claude-opus-5-6" "low")
+       (claude-reader-test--reply "a3" "a2" "API Error" "<synthetic>")
+       (claude-reader-test--done "d1" "a3" "10:00:05" 5000)
+       (claude-reader-test--prompt "u2" "d1" "two" "10:01:00")
+       (claude-reader-test--reply "a4" "u2" "no effort" "claude-haiku-4-5")
+       (claude-reader-test--done "d2" "a4" "10:01:06" 6000)
+       (claude-reader-test--prompt "u3" "d2" "three" "10:02:00")
+       (claude-reader-test--prompt "u4" "u3" "[Request interrupted by user]"
+                                   "10:02:07"))
+    (should (claude-reader-test--shown-p " · 5s · Opus 5.6 low\n"))
+    (should (claude-reader-test--shown-p " · 6s · Haiku 4.5\n"))
+    (should (claude-reader-test--shown-p " · interrupted after 7s\n"))
+    (should (equal (claude-reader-test--ends) '("5s" "6s" "interrupted after 7s")))))
+
+(ert-deftest claude-reader-test-malformed-model ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "hello")
+       (claude-reader-test--reply "a1" "u1" "bad" "claude-opus-5-6" 3)
+       (claude-reader-test--reply "a2" "a1" "good" "claude-opus-5-6" "high"))
+    (should-not (claude-reader-test--shown-p "bad"))
+    (should (claude-reader-test--shown-p "good"))))
+
+(ert-deftest claude-reader-test-current-model ()
+  (let* ((claude-reader--model-directory (make-temp-file "claude-reader-test" t))
+         (saved (expand-file-name "id" claude-reader--model-directory)))
+    (unwind-protect
+        (claude-reader-test--with-reader
+            ((claude-reader-test--prompt "u1" nil "hello"))
+          (setq claude-reader--session-id "id")
+          (claude-reader--update)
+          (should (equal (claude-reader--header-line) " 1/1"))
+          (write-region "Opus 5.6 high\n" nil saved nil 'silent)
+          (claude-reader--update)
+          (should (string-suffix-p "Opus 5.6 high" (claude-reader--header-line)))
+          (write-region "Haiku 4.5\n" nil saved nil 'silent)
+          (claude-reader--update)
+          (should (string-suffix-p "Haiku 4.5" (claude-reader--header-line))))
+      (delete-directory claude-reader--model-directory t))))
+
+(ert-deftest claude-reader-test-header-line-fits ()
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil (make-string 300 ?あ)))
+    (setq claude-reader--current-model "Opus 5.6 high")
+    (set-window-start nil (1- (point-max)))
+    (let ((line (claude-reader--header-line)))
+      (should (string-search "↑ あ" line))
+      (should (<= (string-width line) (window-width))))))
 
 (provide 'claude-reader-test)
 ;;; claude-reader-test.el ends here
