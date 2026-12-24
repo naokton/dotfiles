@@ -16,6 +16,9 @@
 ;; /clear or /resume.  The reader's mode line shows the program status
 ;; Claude Code reports to the terminal, as ghostel's does.
 ;;
+;; A subagent's messages are in a transcript of its own, SESSION/subagents/
+;; agent-ID.jsonl next to the session's.
+;;
 ;; Its tests are in .emacs.d/test/claude-reader-test.el of the dotfiles
 ;; repository, which says how to run them.
 
@@ -92,7 +95,7 @@ turn's duration in the table of contents.")
   "Face for the images the user pasted; its box draws their border.")
 
 (defface claude-reader-fold '((t :inherit shadow :height 0.9 :weight normal))
-  "Face for the button that folds and unfolds a long prompt.")
+  "Face for the buttons on a long prompt or a subagent's report.")
 
 (defconst claude-reader--prompt-columns 80
   "Columns that count as one line of a prompt, whatever the window's width.")
@@ -120,7 +123,7 @@ START is a marker, TITLE the start of the prompt's text, and CLOCK the
 HH:MM it was sent.")
 (defvar-local claude-reader--unfolded nil
   "The keys of the folds to keep unfolded when the transcript is redrawn.
-A prompt's is its time.")
+A prompt's is its time, and a report's (AGENT-ID . TIME).")
 (defvar-local claude-reader--width nil
   "The width in columns that tables are fitted in, or nil before one is known.")
 (defvar-local claude-reader--last-uuid nil
@@ -218,6 +221,15 @@ relative file names in its messages are relative to."
       ;; file.
       (claude-reader--find-transcript id))))
 
+(defun claude-reader--agent-file (id extension)
+  "Return the file of the subagent ID with EXTENSION."
+  (expand-file-name (format "subagents/agent-%s%s" id extension)
+                    (file-name-sans-extension claude-reader--transcript)))
+
+(defun claude-reader--agent-info (id key)
+  (alist-get key
+             (claude-reader--read-json (claude-reader--agent-file id ".meta.json"))))
+
 ;;; Transcript parsing
 
 (defun claude-reader--read-entries (file offset size)
@@ -306,15 +318,48 @@ harness messages such as <local-command-stdout> are not the user's."
                   (and (string-empty-p text) (null images)))
         (list 'prompt text images time role)))))
 
+(defun claude-reader--unescape (text)
+  "Undo the escapes that Claude Code writes in the tags of TEXT."
+  (string-replace "&amp;" "&"
+                  (string-replace "&gt;" ">" (string-replace "&lt;" "<" text))))
+
+(defun claude-reader--notification (text time)
+  "Return the event part for a task notification TEXT that came at TIME."
+  (let* ((field (lambda (tag)
+                  (when-let* ((open (format "<%s>" tag))
+                              (beg (string-search open text))
+                              (end (string-search (format "</%s>" tag) text beg)))
+                    (claude-reader--unescape
+                     (substring text (+ beg (length open)) end)))))
+         (id (funcall field "task-id"))
+         (reply (string-trim (or (funcall field "result") ""))))
+    (list 'event (or (funcall field "summary") "Background task update")
+          nil time nil
+          (when (and id (not (string-empty-p reply)))
+            (cons id reply)))))
+
+(defun claude-reader--agent-result (result time)
+  "Return the event part for RESULT, a toolUseResult, if it is a subagent's."
+  (when-let* (((consp result))
+              ((equal (alist-get 'status result) "completed"))
+              (id (alist-get 'agentId result)))
+    (list 'event
+          (format "Agent \"%s\" finished" (or (claude-reader--agent-info id 'description)
+                                              (alist-get 'agentType result)))
+          nil time 'result
+          (cons id (string-trim (mapconcat (lambda (b) (or (alist-get 'text b) ""))
+                                           (alist-get 'content result) "\n"))))))
+
 (defun claude-reader--entry-parts (entry)
   "Return the parts of transcript ENTRY to show, as (KIND TEXT) lists.
 A prompt's list is (prompt TEXT IMAGES TIME ROLE): TIME is the ISO 8601
 time the user sent it, and ROLE is command as `claude-reader--prompt'
 says, queued for one sent while Claude was working, or nil.  A turn's end
-has its TIME too: (done MILLISECONDS nil TIME).  So does an event, what
-starts a turn other than a prompt, as a subagent's report.  An interrupt,
-\(interrupted nil nil TIME), ends a turn that the user stopped, which has
-no end of its own."
+has its TIME too: (done MILLISECONDS nil TIME).  An event's is
+\(event TEXT nil TIME ROLE REPORT): REPORT is (AGENT-ID . REPLY) or nil,
+and ROLE is result if Claude waited for the subagent.  Any other event
+starts a turn, as a prompt does.  An interrupt, (interrupted nil nil TIME),
+ends a turn that the user stopped, which has no end of its own."
   (let* ((content (alist-get 'content (alist-get 'message entry)))
          (time (alist-get 'timestamp entry))
          (origin (alist-get 'origin entry))
@@ -327,20 +372,17 @@ no end of its own."
                                   (or (alist-get 'name origin) ""))
                    nil time)))
       ("task-notification"
-       (list (list 'event (if (and (stringp content)
-                                   (string-match "<summary>\\([^<]*\\)</summary>"
-                                                 content))
-                              (match-string 1 content)
-                            "Background task update")
-                   nil time)))
+       (list (claude-reader--notification (if (stringp content) content "") time)))
       ((guard (or (alist-get 'isSidechain entry)
                   (alist-get 'isMeta entry)
                   (alist-get 'isCompactSummary entry))))
       (_
        (pcase (alist-get 'type entry)
          ("user"
-          (when-let* ((part (claude-reader--prompt
-                             content time (equal origin-kind "human"))))
+          (when-let* ((part (or (claude-reader--agent-result
+                                 (alist-get 'toolUseResult entry) time)
+                                (claude-reader--prompt
+                                 content time (equal origin-kind "human")))))
             (list (if (string-prefix-p "[Request interrupted by user" (nth 1 part))
                       (list 'interrupted nil nil time)
                     part))))
@@ -348,11 +390,18 @@ no end of its own."
          ("attachment"
           (let* ((attachment (alist-get 'attachment entry))
                  (kind (alist-get 'kind (alist-get 'origin attachment)))
+                 (prompt (alist-get 'prompt attachment))
                  (human (and (equal (alist-get 'commandMode attachment) "prompt")
                              (member kind '(nil "human")))))
             (when-let* (((equal (alist-get 'type attachment) "queued_command"))
-                        (part (claude-reader--prompt (alist-get 'prompt attachment)
-                                                     time human 'queued)))
+                        (part (if (and (equal (alist-get 'commandMode attachment)
+                                              "task-notification")
+                                       (stringp prompt))
+                                  ;; Of these, show only subagents' reports.
+                                  (let ((event (claude-reader--notification
+                                                prompt time)))
+                                    (and (nth 5 event) event))
+                                (claude-reader--prompt prompt time human 'queued))))
               (list part))))
          ("assistant"
           (seq-keep
@@ -889,6 +938,30 @@ KEY is what `claude-reader--unfolded' has for it."
           (overlay-put fold 'claude-reader-text (copy-marker text))
           fold)))))
 
+(defun claude-reader--end-plain-line (beg)
+  (put-text-property beg (point) 'claude-reader-plain t)
+  (insert "\n")
+  (overlay-put (make-overlay beg (point)) 'face 'claude-reader-tool))
+
+(defun claude-reader--insert-report (part report time)
+  "Insert the button of the event line from PART to point, and REPORT below it."
+  (pcase-let* ((`(,id . ,reply) report)
+               (button (unless (string-empty-p reply)
+                         (insert " · ")
+                         (claude-reader--insert-fold-button))))
+    (claude-reader--end-plain-line part)
+    (when button
+      ;; The fold hides the line's newline too.
+      (let ((start (1- (point))))
+        (insert "\n")
+        (claude-reader--insert-markdown reply)
+        (claude-reader--insert-fold-button-below)
+        (let ((end (point)))
+          (insert "\n")
+          (claude-reader--set-fold-part
+           (claude-reader--make-fold start end button "▸ Show reply" (cons id time))
+           part))))))
+
 (defun claude-reader--toggle-fold (fold)
   (let ((folded (not (overlay-get fold 'invisible)))
         (start (overlay-start fold))
@@ -1099,13 +1172,13 @@ MS is a done turn's own duration in milliseconds, and TIME when it ended."
     (put-text-property beg (1+ beg) 'claude-reader-done label)
     (setq claude-reader--working nil)))
 
-(defun claude-reader--insert-part (kind text &optional images time role)
+(defun claude-reader--insert-part (kind text &optional images time role report)
   "Insert the part TEXT of KIND at the end of the buffer.
 IMAGES are a prompt's pasted images.  TIME is when a prompt was sent, an
 event came or a turn ended; a done turn's TEXT is its duration in
-milliseconds.  ROLE is a prompt's, as `claude-reader--entry-parts' says."
+milliseconds.  ROLE and REPORT are as `claude-reader--entry-parts' says."
   (goto-char (point-max))
-  (when (and (memq kind '(prompt event)) (not (eq role 'command)))
+  (when (and (memq kind '(prompt event)) (not (memq role '(command result))))
     (if (and (eq kind 'event) (eq claude-reader--last-kind 'done))
         ;; A turn that an event starts, as a subagent's report, goes on
         ;; with the work: the last turn's end was only a pause.  Remove
@@ -1132,10 +1205,10 @@ milliseconds.  ROLE is a prompt's, as `claude-reader--entry-parts' says."
   (let ((beg (point)))
     (pcase kind
       ((or 'tool 'event)
-       (insert (propertize (concat (if (eq kind 'tool) "- " "↳ ") text)
-                           'claude-reader-plain t)
-               "\n")
-       (overlay-put (make-overlay beg (point)) 'face 'claude-reader-tool))
+       (insert (if (eq kind 'tool) "- " "↳ ") text)
+       (if report
+           (claude-reader--insert-report beg report time)
+         (claude-reader--end-plain-line beg)))
       ((or 'done 'interrupted) (claude-reader--insert-end kind text time))
       ('prompt (claude-reader--insert-prompt text images time))
       (_ (claude-reader--insert-markdown text)
@@ -1200,9 +1273,8 @@ next read starts after it."
   (dolist (entry entries)
     (let ((end (point-max)))
       (condition-case err
-          (pcase-dolist (`(,kind ,text ,images ,time ,role)
-                         (claude-reader--entry-parts entry))
-            (claude-reader--insert-part kind text images time role))
+          (dolist (part (claude-reader--entry-parts entry))
+            (apply #'claude-reader--insert-part part))
         (error
          (claude-reader--truncate (min end (point-max)))
          (message "claude-reader: skipped a transcript entry: %S" err))))))

@@ -46,12 +46,15 @@
    `(attachment . ((type . "queued_command") (commandMode . ,(or mode "prompt"))
                    (prompt . ,text)))))
 
+(defun claude-reader-test--notified (uuid parent text &optional time)
+  (claude-reader-test--entry "user" uuid parent time
+                             '(origin . ((kind . "task-notification")))
+                             `(message . ((content . ,text)))))
+
 (defun claude-reader-test--event (uuid parent summary &optional time)
   "Return a background task's notification with SUMMARY."
-  (claude-reader-test--entry
-   "user" uuid parent time
-   '(origin . ((kind . "task-notification")))
-   `(message . ((content . ,(format "<summary>%s</summary>" summary))))))
+  (claude-reader-test--notified
+   uuid parent (format "<summary>%s</summary>" summary) time))
 
 (defun claude-reader-test--reply (uuid parent text)
   "Return Claude's reply TEXT."
@@ -601,6 +604,142 @@
                           (treesit-node-at (claude-reader-test--find "…") 'markdown)
                           "\\`paragraph\\'")))
           (should (equal (string-trim (treesit-node-text paragraph t)) "…")))))))
+
+;;; Subagents
+
+(defconst claude-reader-test--report "# Result\n\nFound **three** files\n\n| a | b |\n|-|-|\n| 1 | 2 |"
+  "A subagent's last reply.")
+
+(defun claude-reader-test--notification (reply)
+  "Return the text that tells Claude the background agent x1 ended with REPLY."
+  (format "<task-notification>\n<task-id>x1</task-id>\n<status>completed</status>
+<summary>Agent \"Look\" finished</summary>\n<result>%s</result>
+<usage><tool_uses>1</tool_uses></usage>\n</task-notification>" reply))
+
+(defun claude-reader-test--agent-result (uuid parent id reply)
+  "Return the result of an Agent tool call: the subagent ID's REPLY, or nil."
+  (claude-reader-test--entry
+   "user" uuid parent nil
+   `(message . ((content . [((type . "tool_result") (content . "hand-back"))])))
+   `(toolUseResult . ((status . "completed") (agentId . ,id) (agentType . "Explore")
+                      (content . ,(if reply `[((type . "text") (text . ,reply))] []))))))
+
+(ert-deftest claude-reader-test-report-folds ()
+  "A background agent's reply unfolds below its line, however it arrives."
+  (let ((text (claude-reader-test--notification claude-reader-test--report)))
+    (dolist (entry (list (claude-reader-test--notified "u2" "u1" text "10:01:00")
+                         (claude-reader-test--entry
+                          "attachment" "u2" "u1" "10:01:00"
+                          `(attachment . ((type . "queued_command")
+                                          (commandMode . "task-notification")
+                                          (origin . ((kind . "task-notification")))
+                                          (prompt . ,text))))))
+      (claude-reader-test--with-reader
+          ((claude-reader-test--prompt "u1" nil "Go") entry
+           (claude-reader-test--reply "a1" "u2" "Thanks"))
+        (let ((folded (claude-reader-test--visible)))
+          (should (string-search "\n↳ Agent \"Look\" finished · ▸ Show reply\n\nThanks"
+                                 folded))
+          (goto-char (claude-reader-test--find "Agent"))
+          (execute-kbd-macro (kbd "TAB"))
+          (should (string-search "Result\n\nFound " (claude-reader-test--visible)))
+          (should (string-search "\n▾ Show less\n\nThanks" (claude-reader-test--visible)))
+          (should (claude-reader-test--bold-p "three"))
+          (claude-reader-refresh)
+          (should (string-search "\n▾ Show less\n\nThanks" (claude-reader-test--visible)))
+          (goto-char (claude-reader-test--find "Agent"))
+          (claude-reader-toggle-prompt)
+          (goto-char (- (claude-reader-test--find "\nThanks") 1))
+          (execute-kbd-macro (kbd "TAB"))
+          (should (< (point) (claude-reader-test--find "Result")))
+          (goto-char (1- (claude-reader-test--find "\nThanks")))
+          (push-button (1- (point)))
+          (should (equal (claude-reader-test--visible) folded))
+          (goto-char (claude-reader-test--find "three"))
+          (claude-reader-toggle-prompt)
+          (claude-reader-toggle-prompt)
+          (should-not (invisible-p (point)))
+          (should (equal (length (claude-reader--imenu-index)) 2)))))))
+
+(ert-deftest claude-reader-test-report-is-unescaped ()
+  "A report shows the characters that its notification escapes."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--notified
+        "u2" "u1" (claude-reader-test--notification
+                   "`a &lt; b &amp;&amp; &lt;/result&gt; &amp;lt;`")))
+    (should (claude-reader-test--shown-p "`a < b && </result> &lt;`\n"))))
+
+(ert-deftest claude-reader-test-links-in-report ()
+  "The links and headings of a report keep their own keys and clicks."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--agent-result
+        "r1" "u1" "x1" "# Head\n\nhttps://a.example/x and [label](https://b.example/y)")
+       (claude-reader-test--reply "a1" "r1" "# Title\n\nhttps://c.example/"))
+    (goto-char (claude-reader-test--find "Agent"))
+    (claude-reader-toggle-prompt)
+    (let* ((opened nil)
+           (browse-url-browser-function (lambda (url &rest _) (push url opened))))
+      (dolist (string '("https://a" "label"))
+        (let ((pos (claude-reader-test--find string)))
+          (goto-char pos)
+          (should (mouse-on-link-p pos))
+          (execute-kbd-macro (kbd "RET"))
+          (execute-kbd-macro
+           (vector `(mouse-2 (,(selected-window) ,pos (0 . 0) 0 nil ,pos))))))
+      (should (equal (nreverse opened)
+                     '("https://a.example/x" "https://a.example/x"
+                       "https://b.example/y" "https://b.example/y"))))
+    (goto-char (claude-reader-test--find "https://a"))
+    (execute-kbd-macro (kbd "TAB"))
+    (should (<= (claude-reader-test--find "[label") (point)
+                (claude-reader-test--find "label]")))
+    (should (eq (progn (goto-char (claude-reader-test--find "Head"))
+                       (key-binding (kbd "TAB")))
+                (progn (goto-char (claude-reader-test--find "Title"))
+                       (key-binding (kbd "TAB")))))))
+
+(ert-deftest claude-reader-test-waited-agent-starts-no-work ()
+  "The duration of a turn whose start is hidden stays the recorded one."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--command "u1" nil "/theme" "10:00:00")
+       (claude-reader-test--agent-result "r1" "u1" "x1" "reply")
+       (claude-reader-test--done "d1" "r1" "10:10:00" 60000))
+    (should (string-search "· 1m" (claude-reader-test--text)))
+    (should-not (string-search "· 10m" (claude-reader-test--text)))))
+
+(ert-deftest claude-reader-test-queued-report-without-origin ()
+  "A queued report shows by its commandMode alone."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--queued
+        "u2" "u1" (claude-reader-test--notification "reply") nil "task-notification"))
+    (should (claude-reader-test--shown-p "Agent \"Look\" finished"))))
+
+(ert-deftest claude-reader-test-queued-task-without-report ()
+  "A background command's notification during work stays hidden."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--queued
+        "u2" "u1" "<task-notification><summary>Command</summary></task-notification>"
+        nil "task-notification"))
+    (should-not (claude-reader-test--shown-p "Command"))))
+
+(ert-deftest claude-reader-test-report-table-fits ()
+  "Fitting a report's table in another width leaves all of it folded."
+  (cl-letf* ((width 100)
+             ((symbol-function 'window-body-width) (lambda (&rest _) width)))
+    (claude-reader-test--with-reader
+        ((claude-reader-test--prompt "u1" nil "Go")
+         (claude-reader-test--agent-result
+          "r1" "u1" "x1" (concat "| a | b |\n|-|-|\n| x | "
+                                 (string-join (make-list 40 "word") " ") " |")))
+      (let ((folded (claude-reader-test--visible)))
+        (dolist (w '(100 30 100))
+          (setq width w)
+          (claude-reader--wrap-tables (selected-window))
+          (should (equal (claude-reader-test--visible) folded)))))))
 
 ;;; Branches
 
