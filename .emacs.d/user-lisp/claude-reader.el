@@ -576,7 +576,7 @@ ends a turn that the user stopped, which has no end of its own."
 
 (defun claude-reader--mark-urls (beg end)
   (goto-char beg)
-  (while (re-search-forward goto-address-url-regexp end t)
+  (while (re-search-forward markdown-ts--bare-url-regexp end t)
     (let ((start (match-beginning 0)))
       (put-text-property start (point) 'claude-reader-link
                          (string-replace "\\|" "|" (buffer-substring-no-properties
