@@ -119,7 +119,8 @@ It is prompt, text, tool, event, done, interrupted or nil.")
 START is a marker, TITLE the start of the prompt's text, and CLOCK the
 HH:MM it was sent.")
 (defvar-local claude-reader--unfolded nil
-  "The times of the prompts to keep unfolded when the transcript is redrawn.")
+  "The keys of the folds to keep unfolded when the transcript is redrawn.
+A prompt's is its time.")
 (defvar-local claude-reader--width nil
   "The width in columns that tables are fitted in, or nil before one is known.")
 (defvar-local claude-reader--last-uuid nil
@@ -176,6 +177,12 @@ HH:MM it was sent.")
 
 ;;; Session lookup
 
+(defun claude-reader--read-json (file)
+  (ignore-errors
+    (with-temp-buffer
+      (insert-file-contents file)
+      (json-parse-buffer :object-type 'alist :null-object nil))))
+
 (defun claude-reader--session-file (terminal)
   "Return Claude Code's session file for the foreground process of TERMINAL.
 Return nil when TERMINAL is dead or Claude Code is not running there."
@@ -198,11 +205,7 @@ Look for it only when the session has changed.  Also record the
 session's id, and make its working directory `default-directory', which
 relative file names in its messages are relative to."
   (when-let* ((file (claude-reader--session-file claude-reader--terminal))
-              (json (ignore-errors
-                      (with-temp-buffer
-                        (insert-file-contents file)
-                        (json-parse-buffer :object-type 'alist
-                                           :null-object nil))))
+              (json (claude-reader--read-json file))
               (id (alist-get 'sessionId json)))
     (setq claude-reader--session-id id)
     (when-let* ((cwd (alist-get 'cwd json))
@@ -819,46 +822,72 @@ known yet when the first prompts are inserted."
                   end)))
 
 (defun claude-reader--set-fold (fold folded)
-  (let ((time (overlay-get fold 'claude-reader-time)))
+  (let ((key (overlay-get fold 'claude-reader-key)))
     (overlay-put fold 'invisible folded)
     (overlay-put (overlay-get fold 'claude-reader-button) 'display
-                 (if folded
-                     (format "▸ %d more lines"
-                             (overlay-get fold 'claude-reader-hidden))
-                   "▾ Show less"))
-    (setq claude-reader--unfolded (delete time claude-reader--unfolded))
+                 (if folded (overlay-get fold 'claude-reader-label) "▾ Show less"))
+    (setq claude-reader--unfolded (delete key claude-reader--unfolded))
     (unless folded
-      (push time claude-reader--unfolded))))
+      (push key claude-reader--unfolded))))
+
+(defun claude-reader--insert-button (label action help &rest properties)
+  (apply #'insert-button label
+         'action action
+         'help-echo help
+         'face 'claude-reader-fold
+         'follow-link t
+         ;; Above the part's overlay and its face.
+         'priority 1
+         properties))
+
+(defun claude-reader--insert-fold-button ()
+  (claude-reader--insert-button
+   "…"
+   (lambda (button)
+     (claude-reader--press-fold
+      (get-char-property (overlay-start button) 'claude-reader-fold)))
+   "Fold or unfold this message"
+   ;; TAB from a link would get stuck here.
+   'skip t
+   'keymap claude-reader-fold-button-map
+   'display "▾ Show less"))
+
+(defun claude-reader--insert-fold-button-below ()
+  ;; Do not show the empty line that keeps the button out of the last block.
+  (put-text-property (1- (point)) (point) 'claude-reader-invisible t)
+  (insert "\n")
+  (claude-reader--insert-fold-button))
+
+(defun claude-reader--make-fold (start end button label key)
+  "Return a new fold from START to END, whose BUTTON shows LABEL while folded.
+KEY is what `claude-reader--unfolded' has for it."
+  (let ((fold (make-overlay start end)))
+    (overlay-put fold 'claude-reader-button button)
+    (overlay-put fold 'claude-reader-label label)
+    (overlay-put fold 'claude-reader-key key)
+    (overlay-put fold 'isearch-open-invisible
+                 (lambda (fold) (claude-reader--set-fold fold nil)))
+    (claude-reader--set-fold fold (not (member key claude-reader--unfolded)))
+    fold))
+
+(defun claude-reader--set-fold-part (fold beg)
+  "Make TAB toggle the overlay FOLD from BEG to point."
+  (let ((part (make-overlay beg (point))))
+    (overlay-put part 'claude-reader-fold fold)
+    (overlay-put fold 'claude-reader-part part)))
 
 (defun claude-reader--insert-fold (text time)
   "Fold the prompt from TEXT to point, sent at TIME; return nil if it is short."
   (pcase-let ((`(,start . ,hidden) (claude-reader--fold-start text (point))))
     ;; The button would take the place of a single line.
     (when (> hidden 1)
-      ;; Do not show the empty line that keeps the button out of the last block.
-      (put-text-property (1- (point)) (point) 'claude-reader-invisible t)
-      (let ((fold (make-overlay start (point))))
+      (let ((end (point))
+            (button (claude-reader--insert-fold-button-below)))
         (insert "\n")
-        (overlay-put fold 'claude-reader-button
-                     (insert-button "…"
-                                    'action (lambda (_button)
-                                              (claude-reader--press-fold fold))
-                                    'face 'claude-reader-fold
-                                    'follow-link t
-                                    'keymap claude-reader-fold-button-map
-                                    ;; TAB from a link would get stuck here.
-                                    'skip t
-                                    'help-echo "Fold or unfold this message"
-                                    ;; Above the prompt's face.
-                                    'priority 1))
-        (insert "\n")
-        (overlay-put fold 'claude-reader-text (copy-marker text))
-        (overlay-put fold 'claude-reader-hidden hidden)
-        (overlay-put fold 'claude-reader-time time)
-        (overlay-put fold 'isearch-open-invisible
-                     (lambda (fold) (claude-reader--set-fold fold nil)))
-        (claude-reader--set-fold fold (not (member time claude-reader--unfolded)))
-        fold))))
+        (let ((fold (claude-reader--make-fold
+                     start end button (format "▸ %d more lines" hidden) time)))
+          (overlay-put fold 'claude-reader-text (copy-marker text))
+          fold)))))
 
 (defun claude-reader--toggle-fold (fold)
   (let ((folded (not (overlay-get fold 'invisible)))
@@ -867,14 +896,14 @@ known yet when the first prompts are inserted."
         (button (overlay-get fold 'claude-reader-button)))
     (claude-reader--set-fold fold folded)
     (if folded
-        (let ((prompt (overlay-start (overlay-get fold 'claude-reader-prompt))))
+        (let ((part (overlay-start (overlay-get fold 'claude-reader-part))))
           (when (<= start (point) end)
             (goto-char (overlay-start button)))
           (dolist (win (get-buffer-window-list nil nil t))
             (when (and (<= start (window-start win) end)
                        ;; A window at the end follows new messages.
                        (/= (window-point win) (point-max)))
-              (set-window-start win prompt))))
+              (set-window-start win part))))
       ;; Redisplay would scroll down to a point below the text.
       (when (<= start (point))
         (goto-char start)))))
@@ -886,7 +915,7 @@ known yet when the first prompts are inserted."
   (claude-reader--toggle-fold fold))
 
 (defun claude-reader-toggle-prompt ()
-  "Fold or unfold the long prompt at point, or else cycle the heading there."
+  "Fold or unfold the message at point, or else cycle the heading there."
   (interactive)
   (if-let* ((fold (get-char-property (point) 'claude-reader-fold)))
       (claude-reader--toggle-fold fold)
@@ -952,10 +981,9 @@ Record the prompt in `claude-reader--prompts'."
         (when images (insert "\n")))
       (claude-reader--insert-images images labels)
       (overlay-put (make-overlay text-start (point)) 'face 'claude-reader-prompt)
+      ;; TAB works on the images too.
       (when fold
-        (let ((ov (make-overlay beg (point))))
-          (overlay-put ov 'claude-reader-fold fold)
-          (overlay-put fold 'claude-reader-prompt ov))))
+        (claude-reader--set-fold-part fold beg)))
     (push (list (copy-marker beg)
                 (truncate-string-to-width
                  (if (string-empty-p text)
@@ -1321,10 +1349,7 @@ In a reader buffer, quit it."
 (defun claude-reader-terminal-session-id (terminal)
   "Return the id of the session in TERMINAL, a ghostel buffer, or nil if unknown."
   (when-let* ((file (claude-reader--session-file terminal)))
-    (ignore-errors
-      (with-temp-buffer
-        (insert-file-contents file)
-        (alist-get 'sessionId (json-parse-buffer :object-type 'alist))))))
+    (alist-get 'sessionId (claude-reader--read-json file))))
 
 (defun claude-reader-terminal ()
   "Return this reader's terminal, a ghostel buffer."
