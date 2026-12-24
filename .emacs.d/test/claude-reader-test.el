@@ -115,6 +115,10 @@
     (search-forward string)
     (match-beginning 0)))
 
+(defun claude-reader-test--link-at (string)
+  (when-let* ((button (button-at (claude-reader-test--find string))))
+    (button-get button 'help-echo)))
+
 (defun claude-reader-test--shown-p (string)
   "Return non-nil if the buffer has STRING."
   (string-search string (claude-reader-test--text)))
@@ -253,6 +257,112 @@
             (should (> (seq-count (lambda (target) (equal target name)) targets) 1))
             (should (length= (delete-dups targets) 2))))
       (delete-directory dir t))))
+
+(ert-deftest claude-reader-test-table-markdown-links ()
+  "A Markdown link in a cell shows only its text, which opens the link."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--reply
+        "a1" nil
+        (concat "| [head](https://a.example/h) | b |\n|-|-|\n"
+                "| see [PR 12](https://a.example/12), [wiki](https://a.example/x_(y)) |"
+                " [titled](<https://a.example/t> \"title\") |\n"
+                "| [file](src/a.el:12) | [part](#part) |\n"
+                "| `[code](x)` | [日本語](https://a.example/ja) |")))
+    (should (equal (claude-reader-test--text)
+                   (concat "| head            | b      |\n"
+                           "| --------------- | ------ |\n"
+                           "| see PR 12, wiki | titled |\n"
+                           "| file            | part   |\n"
+                           "| `[code](x)`     | 日本語 |\n")))
+    (let ((opened nil))
+      (cl-letf (((symbol-function 'browse-url)
+                 (lambda (url &rest _) (push url opened)))
+                ((symbol-function 'claude-reader--open-link)
+                 (lambda (url) (push (list 'file url) opened)))
+                ((symbol-function 'markdown-ts--follow-fragment)
+                 (lambda (id) (push (list 'heading id) opened))))
+        (dolist (text '("head" "PR 12" "wiki" "titled" "file" "part" "日本語"))
+          (let ((button (button-at (claude-reader-test--find text))))
+            (should (equal (buffer-substring-no-properties
+                            (button-start button) (button-end button))
+                           text))
+            (button-activate button))))
+      (should (equal (nreverse opened)
+                     '("https://a.example/h" "https://a.example/12"
+                       "https://a.example/x_(y)" "https://a.example/t"
+                       (file "src/a.el:12") (heading "part")
+                       "https://a.example/ja"))))
+    (should-not (button-at (claude-reader-test--find "[code]")))))
+
+(ert-deftest claude-reader-test-table-heading-link-in-its-window ()
+  "A click on a heading's link moves the window clicked, not the selected one."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--reply "a1" nil "| a |\n|-|\n| [link](#part) |\n\n# Part"))
+    (let ((window (selected-window))
+          (link (claude-reader-test--find "link"))
+          (heading (claude-reader-test--find "# Part")))
+      (select-window (split-window))
+      (switch-to-buffer (get-buffer-create "*scratch*"))
+      (execute-kbd-macro (vector `(mouse-2 (,window ,link (0 . 0) 0 nil ,link))))
+      (should (= (window-point window) heading)))))
+
+(ert-deftest claude-reader-test-table-links-next-to-text ()
+  "Each link in a cell covers its own text, and nothing beside it."
+  (pcase-dolist
+      (`(,cell . ,links)
+       '(("https://a.example/1と[PR](https://b.example/2)"
+          ("https://a.example/1と" . "https://a.example/1と")
+          ("PR" . "https://b.example/2"))
+         ("[https://c.example](https://d.example)を見る"
+          ("https://c.example" . "https://d.example"))
+         ("$5 [PR](https://a.example/$x) $10" ("PR" . "https://a.example/$x"))
+         ("[PR](https://a.example/x_\\(y\\))" ("PR" . "https://a.example/x_(y)"))
+         ("[PR](https://a.example/1)を参照,https://b.example/2"
+          ("PR" . "https://a.example/1")
+          ("https://b.example/2" . "https://b.example/2"))
+         ("[PR](https://a.example/x\\|y)" ("PR" . "https://a.example/x|y"))
+         ("https://a.example/x\\|y"
+          ("https://a.example/x\\|y" . "https://a.example/x|y"))
+         ("[![alt](https://a.example/i.png)](https://a.example/ci)"
+          ("![alt](https://a.example/i.png)" . "https://a.example/ci"))
+         ("https://a.example/x_(y)"
+          ("https://a.example/x_(y)" . "https://a.example/x_(y)"))
+         ("https://a.example|https://b.example"
+          ("https://a.example" . "https://a.example")
+          ("https://b.example" . "https://b.example"))
+         ("me@b.example" ("me@b.example" . "mailto:me@b.example"))))
+    (ert-info (cell :prefix "Cell: ")
+      (claude-reader-test--with-reader
+          ((claude-reader-test--reply "a1" nil (concat "|x|y|\n|-|-|\n|" cell "|")))
+        (let ((found nil))
+          (dolist (pos (number-sequence (point-min) (1- (point-max))))
+            (when-let* ((button (button-at pos)))
+              (cl-pushnew (cons (buffer-substring-no-properties
+                                 (button-start button) (button-end button))
+                                (substring-no-properties
+                                 (button-get button 'help-echo)))
+                          found :test #'equal)))
+          (should (equal (nreverse found) links)))))))
+
+(ert-deftest claude-reader-test-table-markdown-link-wrapped ()
+  "A Markdown link broken by wrapping opens whole, and joins when widened."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--reply
+        "a1" nil "| a | b |\n|-|-|\n| x | [one two three four](https://a.example/x) |"))
+    (cl-letf* ((width 20)
+               ((symbol-function 'window-body-width) (lambda (&rest _) width))
+               (targets (lambda ()
+                          (mapcar (lambda (text)
+                                    (claude-reader-test--link-at text))
+                                  '("one" "four"))))
+               (url "https://a.example/x"))
+      (claude-reader--wrap-tables (selected-window))
+      (should-not (claude-reader-test--shown-p "one two three four"))
+      (should (equal (funcall targets) (list url url)))
+      (setq width 100)
+      (claude-reader--wrap-tables (selected-window))
+      (should (claude-reader-test--shown-p "one two three four"))
+      (should (equal (funcall targets) (list url url))))))
 
 (ert-deftest claude-reader-test-table-in-code-untouched ()
   (dolist (text '("```\n| a | b |\n|-|-|\n| long | c |\n```"

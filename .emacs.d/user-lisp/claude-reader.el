@@ -563,14 +563,65 @@ ends a turn that the user stopped, which has no end of its own."
 ;; column, which puts every pipe on the grid whatever the fonts.
 ;;
 ;; A table wider than the window has its cells wrapped: a row becomes
-;; several, with a blank one between rows.  The table keeps its source
-;; lines in a text property, to be wrapped again when the width changes.
+;; several, with a blank one between rows.  The table keeps its cells
+;; in a text property, to be wrapped again when the width changes.
+;;
+;; The markdown grammar has no inline markup in cells, so the mode would
+;; show the source of a link in one.
+
+(defconst claude-reader--link-query
+  (treesit-query-compile
+   'markdown-inline
+   '((inline_link (link_text) @text (link_destination) @dest) @link)))
+
+(defun claude-reader--mark-urls (beg end)
+  (goto-char beg)
+  (while (re-search-forward goto-address-url-regexp end t)
+    (let ((start (match-beginning 0)))
+      (put-text-property start (point) 'claude-reader-link
+                         (string-replace "\\|" "|" (buffer-substring-no-properties
+                                                    start (point)))))))
+
+(defun claude-reader--cell-links (cell)
+  "Return CELL with only the text of its links, marked with `claude-reader-link'."
+  (if (not (string-match-p ":\\|](" cell))
+      cell
+    (with-current-buffer (get-buffer-create " *claude-reader-cell*" t)
+      (erase-buffer)
+      ;; The grammar takes $...$ as math, with no links in it.
+      (insert (string-replace "$" "_" cell))
+      (let ((links
+             (and (string-search "](" cell)
+                  (seq-partition
+                   (treesit-query-range (treesit-parser-create 'markdown-inline)
+                                        claude-reader--link-query)
+                   3)))
+            (rest (point-max)))
+        (erase-buffer)
+        (insert cell)
+        ;; From the last, so the positions of the others stay valid.
+        (pcase-dolist (`((,beg . ,end) (,text-beg . ,text-end) (,dest-beg . ,dest-end))
+                       (nreverse links))
+          (claude-reader--mark-urls end rest)
+          (put-text-property
+           text-beg text-end 'claude-reader-link
+           (replace-regexp-in-string
+            "\\\\\\([[:punct:]]\\)" "\\1"
+            (markdown-ts--unbracket-destination
+             (buffer-substring-no-properties dest-beg dest-end))))
+          (delete-region text-end end)
+          (delete-region beg text-beg)
+          (setq rest beg))
+        (claude-reader--mark-urls (point-min) rest))
+      (buffer-string))))
 
 (defun claude-reader--split-row (line)
   "Return the trimmed cells of the table row LINE."
   (let ((row (replace-regexp-in-string "\\\\|" "\0" (string-trim line) t t)))
     (setq row (string-remove-suffix "|" (string-remove-prefix "|" row)))
-    (mapcar (lambda (cell) (string-trim (string-replace "\0" "\\|" cell)))
+    (mapcar (lambda (cell)
+              (string-trim
+               (claude-reader--cell-links (string-replace "\0" "\\|" cell))))
             (split-string row "|"))))
 
 (defun claude-reader--space-to (n column)
@@ -647,11 +698,9 @@ no-break space, displayed as padding too."
      (number-sequence 0 (1- (apply #'max (mapcar #'length wrapped))))
      "\n")))
 
-(defun claude-reader--format-table (lines &optional width)
-  "Return the table LINES, whose second line is the delimiter row, aligned.
-Wrap its cells if it is wider than WIDTH, when non-nil."
-  (let* ((rows (mapcar #'claude-reader--split-row lines))
-         (aligns (mapcar (lambda (cell)
+(defun claude-reader--format-table (rows &optional width)
+  "Return the table ROWS aligned, and wrapped to WIDTH if non-nil."
+  (let* ((aligns (mapcar (lambda (cell)
                            (cond ((and (string-prefix-p ":" cell)
                                        (string-suffix-p ":" cell))
                                   'center)
@@ -675,12 +724,11 @@ Wrap its cells if it is wider than WIDTH, when non-nil."
                                                   widths aligns)))
               ;; Set the rows apart when one of them is wrapped.
               (if (seq-some (lambda (row) (string-search "\n" row)) body)
-                  (cdr (mapcan (lambda (row)
-                                 (list (claude-reader--format-row nil widths) row))
-                               body))
+                  (let ((rule (claude-reader--format-row nil widths)))
+                    (cdr (mapcan (lambda (row) (list rule row)) body)))
                 body))
       "\n")
-     'claude-reader-table lines)))
+     'claude-reader-table rows)))
 
 (defun claude-reader--block-end (block)
   "Return the text that closes the Markdown node BLOCK, or nil if it needs none."
@@ -743,7 +791,9 @@ parts share one document, so it would run on through every later part."
             (let ((lines (split-string (buffer-substring beg (point)) "\n" t)))
               (when (cdr lines)
                 (delete-region beg (point))
-                (insert (claude-reader--format-table lines width) "\n"))))))
+                (insert (claude-reader--format-table
+                         (mapcar #'claude-reader--split-row lines) width)
+                        "\n"))))))
       (buffer-substring (point-min) (1- (point-max))))))
 
 ;;; Links
@@ -816,11 +866,8 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
     (claude-reader--open-file name line col heading)))
 
 (defun claude-reader--mark-links (text)
-  "Return TEXT with the property `claude-reader-link' on its links.
-They are names of existing files, whose value is (NAME LINE COL), and
-bare URLs in table rows, whose value is the URL.  They are found before
-their table is wrapped, which may break them.
-Leave alone a Markdown link's destination, whose link text is the link."
+  "Mark the existing files' names in TEXT with `claude-reader-link'."
+  ;; Before their table is wrapped, which may break them.
   (with-temp-buffer
     (insert text)
     (goto-char (point-min))
@@ -837,19 +884,11 @@ Leave alone a Markdown link's destination, whose link text is the link."
           (put-text-property start stop 'claude-reader-link link))
         ;; The anchor before a name may be the end of the last match.
         (goto-char stop)))
-    ;; `markdown-ts-mode' links the bare URLs elsewhere, which stay whole.
-    (goto-char (point-min))
-    (while (re-search-forward "^[ \t]*|" nil t)
-      (while (re-search-forward goto-address-url-regexp (pos-eol) t)
-        (put-text-property (match-beginning 0) (match-end 0)
-                           'claude-reader-link (match-string-no-properties 0)))
-      (forward-line 1))
     (buffer-string)))
 
 (defun claude-reader--make-links (beg end)
-  "Make the links that `claude-reader--mark-links' marked into buttons.
-Do so between BEG and END.  Use overlays: font-lock manages the `button'
-text property."
+  "Make the text marked with `claude-reader-link' from BEG to END into buttons."
+  ;; Overlays, as font-lock manages the `button' text property.
   (let ((pos beg))
     (while (setq pos (text-property-not-all pos end 'claude-reader-link nil))
       (let ((next (next-single-property-change pos 'claude-reader-link nil end))
@@ -861,7 +900,14 @@ text property."
                                   (claude-reader--open-from
                                    button #'claude-reader--open-file
                                    name line col nil))
-                                 (url (browse-url url))))
+                                 ((pred (string-prefix-p "#"))
+                                  (claude-reader--select-clicked-window)
+                                  (markdown-ts--follow-fragment
+                                   (substring link 1)))
+                                 ((pred claude-reader--file-destination-p)
+                                  (claude-reader--open-from
+                                   button #'claude-reader--open-link link))
+                                 (_ (browse-url link))))
                      'face 'link
                      'evaporate t
                      'follow-link t
@@ -872,19 +918,21 @@ text property."
 ;; `markdown-ts--fontify-bare-uri' puts mailto: before a bare URL too.
 (define-advice markdown-ts--make-link-button
     (:around (make beg end url) claude-reader)
-  "In a reader, open a link to a file with `claude-reader--open-link'.
-Also remove the mailto: before a bare URL."
+  "Open files with `claude-reader--open-link', and leave table links to the reader."
   (let ((dest (replace-regexp-in-string
                "\\`mailto:\\([a-z]+:\\)" "\\1"
                (markdown-ts--unbracket-destination url))))
-    (if (and (derived-mode-p 'claude-reader-mode)
-             (claude-reader--file-destination-p dest))
-        (make-text-button beg end
-                          'action (lambda (button)
-                                    (claude-reader--open-from
-                                     button #'claude-reader--open-link dest))
-                          'help-echo dest)
-      (funcall make beg end dest))))
+    (cond
+     ((and (get-text-property beg 'claude-reader-table)
+           (get-text-property beg 'claude-reader-link)))
+     ((and (derived-mode-p 'claude-reader-mode)
+           (claude-reader--file-destination-p dest))
+      (make-text-button beg end
+                        'action (lambda (button)
+                                  (claude-reader--open-from
+                                   button #'claude-reader--open-link dest))
+                        'help-echo dest))
+     (t (funcall make beg end dest)))))
 
 ;;; Rendering
 
