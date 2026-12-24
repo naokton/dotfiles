@@ -19,6 +19,9 @@
 ;; A past session, opened from claude-reader-history.el, has no terminal
 ;; until `claude-reader-show-terminal' resumes it in a new one.
 ;;
+;; Claude Code saves the fork that `claude-reader-btw' asks in as a session of
+;; its own, named "btw: QUESTION".
+;;
 ;; A subagent's messages are in a transcript of its own, SESSION/subagents/
 ;; agent-ID.jsonl next to the session's.  A subagent that hands its report
 ;; back sends it as a message of its own, and the tool result or task
@@ -42,9 +45,10 @@
 (declare-function ghostel-foreground-pid "ghostel")
 (declare-function ghostel-send-string "ghostel")
 (declare-function ghostel-status-mode-line "ghostel-status")
-;; A past session's links can be opened before ghostel is loaded.
+;; A past session's reader can use these before ghostel is loaded.
 (autoload 'ghostel--file-uri-decode "ghostel")
 (autoload 'ghostel--goto-file-location "ghostel-links")
+(autoload 'ghostel-exec "ghostel")
 (defvar ghostel-program-status)
 
 (defgroup claude-reader nil
@@ -153,6 +157,7 @@ A prompt's is its time, and a report's (AGENT-ID . TIME).")
   "In a subagent's reader, the working directory of the session's.")
 
 (defvar-keymap claude-reader-mode-map
+  "b" #'claude-reader-btw
   "g" #'claude-reader-refresh
   "i" #'claude-reader-show-terminal
   "n" #'claude-reader-next-prompt
@@ -1715,9 +1720,12 @@ After /clear, the reader shows the old session until the new one has a
 message."
   claude-reader--session-id)
 
+(defun claude-reader--shown-session-id ()
+  (file-name-base (or claude-reader--transcript
+                      (user-error "This reader has no session yet"))))
+
 (defun claude-reader--resume ()
-  (let ((id (file-name-base (or claude-reader--transcript
-                                (user-error "This reader has no session yet")))))
+  (let ((id (claude-reader--shown-session-id)))
     ;; Two processes would both write to the transcript.
     (when-let* ((pid (claude-reader--session-pid id)))
       (user-error "This session already runs elsewhere, in process %d" pid))
@@ -1740,6 +1748,40 @@ reader alone again."
                         (let ((display-buffer-overriding-action action))
                           (save-current-buffer (claude-reader--resume)))))
                    action)))
+
+(defun claude-reader--btw-command (id question)
+  (mapconcat #'shell-quote-argument
+             (list "claude" "--resume" id "--fork-session"
+                   "--name" (concat "btw: " (truncate-string-to-width
+                                             (string-clean-whitespace question)
+                                             60 nil nil "…"))
+                   "--permission-mode" "manual"
+                   ;; Unlike --disallowedTools, a rule keeps the list of tools,
+                   ;; so that the fork can use the session's prompt cache.
+                   "--settings" "{\"permissions\":{\"deny\":[\"Edit(//**)\"]}}"
+                   ;; The space keeps "doctor" from running `claude doctor'.
+                   "--" (concat question " "))
+             " "))
+
+(defun claude-reader-btw (question)
+  "Ask QUESTION about this session in a fork of it, in a terminal on the right.
+The session itself is left alone, even while it works.  The fork's
+editing tools are denied, and commands that may change something ask
+first, unless Claude Code's settings allow them."
+  (interactive (list (read-string "btw: " nil nil nil t)) claude-reader-mode)
+  (when claude-reader--agent-id
+    (user-error "This is a subagent's conversation"))
+  (when (string-blank-p question)
+    (user-error "No question"))
+  (let ((command (claude-reader--btw-command (claude-reader--shown-session-id)
+                                             question)))
+    (pop-to-buffer (generate-new-buffer "*ghostel btw*")
+                   '(display-buffer-in-direction (direction . right)))
+    ;; An interactive shell, for the PATH that Emacs may lack.  Typed in a
+    ;; terminal instead, a long question could be cut.  The terminal closes
+    ;; when the shell exits, so after an error, wait for RET.
+    (ghostel-exec (current-buffer) shell-file-name
+                  (list "-ic" (concat command " || read -r _")))))
 
 (defun claude-reader--show-agent (id)
   "Show the transcript of the subagent ID in a reader of its own."

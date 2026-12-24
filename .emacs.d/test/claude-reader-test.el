@@ -1114,5 +1114,30 @@ META is what its .meta.json has, and ENTRIES its messages."
       (should (string-search "↑ あ" line))
       (should (<= (string-width line) (window-width))))))
 
+(ert-deftest claude-reader-test-btw ()
+  "A side question starts a named fork of the shown session."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "hello"))
+    (save-window-excursion
+      (let ((id (file-name-base claude-reader--transcript))
+            (directory default-directory)
+            (question "What's `this`?\n$HOME \"質問\"")
+            (command nil))
+        (cl-letf (((symbol-function 'ghostel-exec)
+                   (lambda (_buffer _shell args)
+                     (setq command (split-string-shell-command
+                                  (string-remove-suffix " || read -r _" (cadr args)))))))
+          (claude-reader-btw question)
+          (unwind-protect
+              (should (equal default-directory directory))
+            (kill-buffer)))
+        (should (equal (seq-take command 4)
+                       `("claude" "--resume" ,id "--fork-session")))
+        (should (equal (cadr (member "--name" command))
+                       "btw: What's `this`? $HOME \"質問\""))
+        (should (equal (last command 2) `("--" ,(concat question " "))))))
+    (setq claude-reader--agent-id "x")
+    (should-error (claude-reader-btw "question") :type 'user-error)))
+
 (provide 'claude-reader-test)
 ;;; claude-reader-test.el ends here
