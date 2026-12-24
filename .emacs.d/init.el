@@ -1354,6 +1354,7 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
   :hook
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-visual-wrap)
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-ignore-margin-clicks)
+  ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-hide-quote-marks)
   :config
   (defvar-keymap my/markdown-outline-override-map
     :doc "`outline-minor-mode-map' without its bindings for clicks in the margins."
@@ -1381,6 +1382,24 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
     (pcase-let ((`(,beg ,end ,url) args))
       (list beg end
             (replace-regexp-in-string "\\`mailto:\\([a-z]+://\\)" "\\1" url))))
+  ;; Workaround for Emacs 31.1.90, which hides the > only on a quote's first
+  ;; line and within its paragraphs, and there hides the indentation of a list
+  ;; around the quote too. The function is a capture name in a query, which
+  ;; cannot have a slash.
+  (defun my-markdown-fontify-continuation (node &rest _)
+    (when markdown-ts-hide-markup
+      (save-excursion
+        (goto-char (treesit-node-start node))
+        (put-text-property (point) (treesit-node-end node) 'invisible nil)
+        (while (re-search-forward "> ?" (treesit-node-end node) t)
+          (put-text-property (match-beginning 0) (match-end 0)
+                             'invisible 'markdown-ts--markup)))))
+  (defun my/markdown-hide-quote-marks ()
+    (treesit-add-font-lock-rules
+     (treesit-font-lock-rules
+      :language 'markdown
+      :feature 'paragraph
+      '((block_continuation) @my-markdown-fontify-continuation))))
   ;; Workaround for Emacs 31.1.90. RET in a code block fails with
   ;; "number-or-marker-p, many" because ddskk advises `newline', and
   ;; `func-arity' of an advised function returns (0 . many).
