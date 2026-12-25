@@ -32,12 +32,13 @@ fmt_days_hours() {
 # percentage ramp: ramp <pct> <lo> <mid> <hi>  (hi at >=80, mid at >=50, lo below)
 ramp() { [ "$1" -ge 80 ] && printf '%b' "$4" || { [ "$1" -ge 50 ] && printf '%b' "$3" || printf '%b' "$2"; }; }
 
-# percentage -> single block character ▁▂▃▄▅▆▇█ on the track background
+# percentage -> nearest single block character ▁▂▃▄▅▆▇█ on the track background
+# (at least ▁ above 0%)
 pct_block() {
-    local blocks=(▁ ▂ ▃ ▄ ▅ ▆ ▇ █) idx=$(( $1 / 13 )) c=' '
-    [ "$idx" -gt 7 ] && idx=7
-    [ "$1" -gt 0 ] && c=${blocks[$idx]}
-    printf '%b%s\033[49m' "$bg_track" "$c"
+    local blocks=(' ' ▁ ▂ ▃ ▄ ▅ ▆ ▇ █) idx=$(( ($1 * 8 + 50) / 100 ))
+    [ "$1" -gt 0 ] && [ "$idx" -eq 0 ] && idx=1
+    [ "$idx" -gt 8 ] && idx=8
+    printf '%b%s\033[49m' "$bg_track" "${blocks[$idx]}"
 }
 
 # bar graph: make_bar <pct> <color>
