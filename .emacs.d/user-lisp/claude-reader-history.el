@@ -196,14 +196,29 @@
             (replace-regexp-in-string
              regexp (lambda (word) (propertize word 'face 'match)) line t t))))
 
+(defun claude-reader-history--btw-p (session)
+  (string-prefix-p claude-reader--btw-prefix (plist-get session :title)))
+
 (defun claude-reader-history--search (sessions input callback)
   "Search SESSIONS for the words in INPUT, passing each batch's to CALLBACK."
   (when-let* ((words (split-string input nil t)))
-    (let ((count 0))
+    (let ((count 0)
+          (seen (make-hash-table :test #'equal))
+          ;; A fork copies the messages before it, uuids included.  Side
+          ;; questions come last, for the original to be found first.
+          (sessions (sort sessions
+                          :key (lambda (session)
+                                 (if (claude-reader-history--btw-p session) 1 0)))))
       (while (and sessions (< count claude-reader-history-max-matches))
         (let* ((batch (mapcar (lambda (session) (cons (plist-get session :file) session))
                               (seq-take sessions 20)))
-               (matches (claude-reader-history--search-files (mapcar #'car batch) words)))
+               (matches (seq-remove
+                         (pcase-lambda (`(,file ,uuid . ,_))
+                           (if (gethash uuid seen)
+                               (claude-reader-history--btw-p (cdr (assoc file batch)))
+                             (puthash uuid t seen)
+                             nil))
+                         (claude-reader-history--search-files (mapcar #'car batch) words))))
           (setq sessions (seq-drop sessions 20))
           (funcall callback
                    (mapcar

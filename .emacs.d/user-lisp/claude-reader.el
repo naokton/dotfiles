@@ -19,6 +19,9 @@
 ;; A past session, opened from claude-reader-history.el, has no terminal
 ;; until `claude-reader-show-terminal' resumes it in a new one.
 ;;
+;; Claude Code saves the fork that `claude-reader-btw' asks in as a session of
+;; its own, named "btw: QUESTION".
+;;
 ;; A subagent's messages are in a transcript of its own, SESSION/subagents/
 ;; agent-ID.jsonl next to the session's.  A subagent that hands its report
 ;; back sends it as a message of its own, and the tool result or task
@@ -42,9 +45,10 @@
 (declare-function ghostel-foreground-pid "ghostel")
 (declare-function ghostel-send-string "ghostel")
 (declare-function ghostel-status-mode-line "ghostel-status")
-;; A past session's links can be opened before ghostel is loaded.
+;; A past session's reader can use these before ghostel is loaded.
 (autoload 'ghostel--file-uri-decode "ghostel")
 (autoload 'ghostel--goto-file-location "ghostel-links")
+(autoload 'ghostel-exec "ghostel")
 (defvar ghostel-program-status)
 
 (defgroup claude-reader nil
@@ -153,6 +157,7 @@ A prompt's is its time, and a report's (AGENT-ID . TIME).")
   "In a subagent's reader, the working directory of the session's.")
 
 (defvar-keymap claude-reader-mode-map
+  "b" #'claude-reader-btw
   "g" #'claude-reader-refresh
   "i" #'claude-reader-show-terminal
   "n" #'claude-reader-next-prompt
@@ -1604,6 +1609,14 @@ without the branches left, and keep the windows where they are."
                      (not (buffer-live-p claude-reader--terminal)))))
             (claude-reader--buffers)))
 
+(defun claude-reader--new-reader (name terminal)
+  "Return a new reader buffer named for NAME, of the ghostel buffer TERMINAL."
+  (with-current-buffer (generate-new-buffer (format "*Claude reader: %s*" name))
+    (claude-reader-mode)
+    ;; After the mode: `kill-all-local-variables' would clear it.
+    (claude-reader--attach terminal)
+    (current-buffer)))
+
 (defun claude-reader--buffer-for (terminal)
   "Return the reader buffer of the ghostel buffer TERMINAL, creating it if needed."
   (or (claude-reader--reader terminal)
@@ -1615,12 +1628,7 @@ without the branches left, and keep the windows where they are."
       (progn
         (unless (claude-reader--session-file terminal)
           (user-error "Claude Code is not running in this terminal"))
-        (with-current-buffer (generate-new-buffer
-                              (format "*Claude reader: %s*" (buffer-name terminal)))
-          (claude-reader-mode)
-          ;; After the mode: `kill-all-local-variables' would clear it.
-          (claude-reader--attach terminal)
-          (current-buffer)))))
+        (claude-reader--new-reader (buffer-name terminal) terminal))))
 
 (defun claude-reader--show (reader)
   (with-current-buffer reader (claude-reader--update))
@@ -1715,9 +1723,12 @@ After /clear, the reader shows the old session until the new one has a
 message."
   claude-reader--session-id)
 
+(defun claude-reader--shown-session-id ()
+  (file-name-base (or claude-reader--transcript
+                      (user-error "This reader has no session yet"))))
+
 (defun claude-reader--resume ()
-  (let ((id (file-name-base (or claude-reader--transcript
-                                (user-error "This reader has no session yet")))))
+  (let ((id (claude-reader--shown-session-id)))
     ;; Two processes would both write to the transcript.
     (when-let* ((pid (claude-reader--session-pid id)))
       (user-error "This session already runs elsewhere, in process %d" pid))
@@ -1740,6 +1751,48 @@ reader alone again."
                         (let ((display-buffer-overriding-action action))
                           (save-current-buffer (claude-reader--resume)))))
                    action)))
+
+(defconst claude-reader--btw-prefix "btw: "
+  "Start of the name of a side question's session.")
+
+(defun claude-reader--btw-command (id name question)
+  (mapconcat #'shell-quote-argument
+             ;; No option that changes the permissions or the tools: the fork's
+             ;; tool descriptions would differ from the session's, and it
+             ;; could not use the session's prompt cache.
+             (list "claude" "--resume" id "--fork-session"
+                   "--name" name
+                   ;; The space keeps "doctor" from running `claude doctor'.
+                   "--" (concat question " "))
+             " "))
+
+(defun claude-reader-btw (question)
+  "Ask QUESTION about this session in a fork of it, in a reader on the right.
+The fork has the permissions of a new session, so it can change files,
+even while the session itself works.  Its terminal is under the reader,
+as with `claude-reader-toggle': \\<claude-reader-mode-map>\\[quit-window] shows it."
+  (interactive (list (read-string "btw: " nil nil nil t)) claude-reader-mode)
+  (when claude-reader--agent-id
+    (user-error "This is a subagent's conversation"))
+  (when (string-blank-p question)
+    (user-error "No question"))
+  (let* ((name (concat claude-reader--btw-prefix (truncate-string-to-width
+                                (string-clean-whitespace question)
+                                60 nil nil "…")))
+         (command (claude-reader--btw-command (claude-reader--shown-session-id)
+                                              name question))
+         ;; It gets this reader's directory, the session's, and its reader
+         ;; gets it from there.
+         (terminal (generate-new-buffer "*ghostel btw*")))
+    ;; An interactive shell, for the PATH that Emacs may lack.  Typed in a
+    ;; terminal instead, a long question could be cut.  The terminal closes
+    ;; when the shell exits, so after an error, wait for RET.
+    ;; Shown first, for its size, and for `quit-window' in the reader to
+    ;; give the window back to it.
+    (pop-to-buffer terminal '(display-buffer-in-direction (direction . right)))
+    (ghostel-exec terminal shell-file-name
+                  (list "-ic" (concat command " || read -r _")))
+    (claude-reader--show (claude-reader--new-reader name terminal))))
 
 (defun claude-reader--show-agent (id)
   "Show the transcript of the subagent ID in a reader of its own."
