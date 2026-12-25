@@ -106,6 +106,10 @@ its outcome."
 They are the time above a prompt, the line that ends a turn, and a
 turn's duration in the table of contents.")
 
+(defface claude-reader-rule
+  '((t :inherit markdown-ts-thematic-break :overline t :extend t))
+  "Face for the empty line whose top edge is the rule above a prompt.")
+
 (defface claude-reader-image '((t :box (:line-width 1 :color "gray60")))
   "Face for the images the user pasted; its box draws their border.")
 
@@ -987,10 +991,6 @@ the reader, the narrowest counts."
            (overlay-put ov 'keymap image-map)))))
    images))
 
-(defun claude-reader--insert-hidden-line ()
-  "Insert an empty line that ends the Markdown block above, but does not show."
-  (insert (propertize "\n" 'claude-reader-invisible t)))
-
 ;;; Folding
 
 ;; Folding changes no text, only an overlay's `invisible' property, so all
@@ -1210,16 +1210,16 @@ KEY is what `claude-reader--unfolded' has for it."
 Labels left in TEXT would be Markdown links without a target.  TIME, the
 ISO 8601 time it was sent, is shown dimmed above the prompt, as a
 paragraph of its own: a first line of `---' would make it a heading.
-The empty line that this takes is hidden.
 Record the prompt in `claude-reader--prompts', and return where TEXT starts."
   (let ((labels nil)
         (beg (point))
         (clock (and time (format-time-string "%H:%M" (date-to-time time)))))
     (when clock
       ;; The mark Claude Code's TUI puts before the user's messages.
-      (insert "❯ " clock "\n")
-      (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
-      (claude-reader--insert-hidden-line))
+      ;; Hide this newline, not the next: in Emacs 31, C-p and scrolling up
+      ;; stop at a rule that follows a hidden newline.
+      (insert "❯ " clock (propertize "\n" 'claude-reader-invisible t) "\n")
+      (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done))
     (setq text (string-trim
                 (replace-regexp-in-string
                  "\\[\\(Image #[0-9]+\\)\\]"
@@ -1396,8 +1396,9 @@ Return where the text of a prompt or reply starts, or nil for other kinds."
   (cond ((bobp))
         ((eq kind 'prompt)
          ;; Only an empty line ends an HTML block such as <div>.
-         (claude-reader--insert-hidden-line)
-         (insert "* * *\n\n"))
+         (insert "\n\n")
+         (overlay-put (make-overlay (1- (point)) (point))
+                      'face 'claude-reader-rule))
         ((not (and (eq kind 'tool) (eq claude-reader--last-kind 'tool)))
          (insert "\n")))
   (prog1

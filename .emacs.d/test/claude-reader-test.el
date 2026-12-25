@@ -284,8 +284,8 @@
   (dolist (text '("```\nx\n```" "<!-- x -->\n\ny" "<pre>\nx\n</pre>" "<div>\nx"))
     (should (equal (claude-reader--markdown-block text) text))))
 
-(ert-deftest claude-reader-test-rule-right-below-response ()
-  "No empty line shows above a prompt's rule, which is a rule after any part."
+(ert-deftest claude-reader-test-rule-below-response ()
+  "One empty line shows above a prompt's rule, which ends the block above."
   (dolist (last (cl-list*
                  (claude-reader-test--tool "a1" "u1" "tool")
                  (claude-reader-test--done "a1" "u1" "10:00:10" 10000)
@@ -298,15 +298,32 @@
           ((claude-reader-test--prompt "u1" nil "first")
            last
            (claude-reader-test--prompt "u2" "a1" "second"))
-        (let ((rule (claude-reader-test--find "* * *")))
+        (let ((rule (1- (caar claude-reader--prompts))))
+          (should (eq (get-char-property rule 'face) 'claude-reader-rule))
           ;; The closing fence of a code block is hidden too.
           (should (string-match-p
-                   "[^\n]\n\\'"
+                   "[^\n]\n\n\\'"
                    (mapconcat (lambda (pos)
                                 (if (invisible-p pos) "" (string (char-after pos))))
                               (number-sequence (point-min) (1- rule)))))
-          (should (equal (treesit-node-type (treesit-node-at rule 'markdown))
-                         "thematic_break")))))))
+          (should (treesit-parent-until
+                   (treesit-node-at (claude-reader-test--find "second") 'markdown)
+                   "\\`paragraph\\'")))))))
+
+(ert-deftest claude-reader-test-no-line-stops-previous-line ()
+  "No `display' string with a newline follows an invisible newline."
+  ;; `vertical-motion' stops there, but not in batch mode.
+  (dolist (prompt '("text" "---\ntext" "***"))
+    (ert-info (prompt :prefix "Prompt: ")
+      (claude-reader-test--with-reader
+          ((claude-reader-test--prompt "u1" nil "first")
+           (claude-reader-test--reply "a1" "u1" "text\n\n---")
+           (claude-reader-test--prompt "u2" "a1" prompt))
+        (goto-char (point-min))
+        (while (zerop (forward-line 1))
+          (let ((display (get-char-property (point) 'display)))
+            (when (and (stringp display) (string-search "\n" display))
+              (should-not (invisible-p (1- (point)))))))))))
 
 (ert-deftest claude-reader-test-prompt-right-below-time ()
   "No empty line shows below a prompt's time, which is still its own paragraph."
@@ -318,8 +335,8 @@
         (let ((eol (line-end-position))
               (paragraph (treesit-parent-until
                           (treesit-node-at (point) 'markdown) "\\`paragraph\\'")))
-          (should-not (invisible-p eol))
-          (should (invisible-p (1+ eol)))
+          (should (invisible-p eol))
+          (should-not (invisible-p (1+ eol)))
           (should-not (invisible-p (+ 2 eol)))
           (should paragraph)
           (should (<= (treesit-node-end paragraph) (1+ eol))))))))
