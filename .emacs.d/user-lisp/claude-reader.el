@@ -1609,6 +1609,14 @@ without the branches left, and keep the windows where they are."
                      (not (buffer-live-p claude-reader--terminal)))))
             (claude-reader--buffers)))
 
+(defun claude-reader--new-reader (name terminal)
+  "Return a new reader buffer named for NAME, of the ghostel buffer TERMINAL."
+  (with-current-buffer (generate-new-buffer (format "*Claude reader: %s*" name))
+    (claude-reader-mode)
+    ;; After the mode: `kill-all-local-variables' would clear it.
+    (claude-reader--attach terminal)
+    (current-buffer)))
+
 (defun claude-reader--buffer-for (terminal)
   "Return the reader buffer of the ghostel buffer TERMINAL, creating it if needed."
   (or (claude-reader--reader terminal)
@@ -1620,12 +1628,7 @@ without the branches left, and keep the windows where they are."
       (progn
         (unless (claude-reader--session-file terminal)
           (user-error "Claude Code is not running in this terminal"))
-        (with-current-buffer (generate-new-buffer
-                              (format "*Claude reader: %s*" (buffer-name terminal)))
-          (claude-reader-mode)
-          ;; After the mode: `kill-all-local-variables' would clear it.
-          (claude-reader--attach terminal)
-          (current-buffer)))))
+        (claude-reader--new-reader (buffer-name terminal) terminal))))
 
 (defun claude-reader--show (reader)
   (with-current-buffer reader (claude-reader--update))
@@ -1749,39 +1752,47 @@ reader alone again."
                           (save-current-buffer (claude-reader--resume)))))
                    action)))
 
-(defun claude-reader--btw-command (id question)
+(defconst claude-reader--btw-prefix "btw: "
+  "Start of the name of a side question's session.")
+
+(defun claude-reader--btw-command (id name question)
   (mapconcat #'shell-quote-argument
+             ;; No option that changes the permissions or the tools: the fork's
+             ;; tool descriptions would differ from the session's, and it
+             ;; could not use the session's prompt cache.
              (list "claude" "--resume" id "--fork-session"
-                   "--name" (concat "btw: " (truncate-string-to-width
-                                             (string-clean-whitespace question)
-                                             60 nil nil "…"))
-                   "--permission-mode" "manual"
-                   ;; Unlike --disallowedTools, a rule keeps the list of tools,
-                   ;; so that the fork can use the session's prompt cache.
-                   "--settings" "{\"permissions\":{\"deny\":[\"Edit(//**)\"]}}"
+                   "--name" name
                    ;; The space keeps "doctor" from running `claude doctor'.
                    "--" (concat question " "))
              " "))
 
 (defun claude-reader-btw (question)
-  "Ask QUESTION about this session in a fork of it, in a terminal on the right.
-The session itself is left alone, even while it works.  The fork's
-editing tools are denied, and commands that may change something ask
-first, unless Claude Code's settings allow them."
+  "Ask QUESTION about this session in a fork of it, in a reader on the right.
+The fork has the permissions of a new session, so it can change files,
+even while the session itself works.  Its terminal is under the reader,
+as with `claude-reader-toggle': \\<claude-reader-mode-map>\\[quit-window] shows it."
   (interactive (list (read-string "btw: " nil nil nil t)) claude-reader-mode)
   (when claude-reader--agent-id
     (user-error "This is a subagent's conversation"))
   (when (string-blank-p question)
     (user-error "No question"))
-  (let ((command (claude-reader--btw-command (claude-reader--shown-session-id)
-                                             question)))
-    (pop-to-buffer (generate-new-buffer "*ghostel btw*")
-                   '(display-buffer-in-direction (direction . right)))
+  (let* ((name (concat claude-reader--btw-prefix (truncate-string-to-width
+                                (string-clean-whitespace question)
+                                60 nil nil "…")))
+         (command (claude-reader--btw-command (claude-reader--shown-session-id)
+                                              name question))
+         ;; It gets this reader's directory, the session's, and its reader
+         ;; gets it from there.
+         (terminal (generate-new-buffer "*ghostel btw*")))
     ;; An interactive shell, for the PATH that Emacs may lack.  Typed in a
     ;; terminal instead, a long question could be cut.  The terminal closes
     ;; when the shell exits, so after an error, wait for RET.
-    (ghostel-exec (current-buffer) shell-file-name
-                  (list "-ic" (concat command " || read -r _")))))
+    ;; Shown first, for its size, and for `quit-window' in the reader to
+    ;; give the window back to it.
+    (pop-to-buffer terminal '(display-buffer-in-direction (direction . right)))
+    (ghostel-exec terminal shell-file-name
+                  (list "-ic" (concat command " || read -r _")))
+    (claude-reader--show (claude-reader--new-reader name terminal))))
 
 (defun claude-reader--show-agent (id)
   "Show the transcript of the subagent ID in a reader of its own."

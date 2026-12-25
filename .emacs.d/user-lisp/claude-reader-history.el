@@ -197,7 +197,7 @@
              regexp (lambda (word) (propertize word 'face 'match)) line t t))))
 
 (defun claude-reader-history--btw-p (session)
-  (string-prefix-p "btw: " (plist-get session :title)))
+  (string-prefix-p claude-reader--btw-prefix (plist-get session :title)))
 
 (defun claude-reader-history--search (sessions input callback)
   "Search SESSIONS for the words in INPUT, passing each batch's to CALLBACK."

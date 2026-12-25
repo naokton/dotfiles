@@ -1115,27 +1115,44 @@ META is what its .meta.json has, and ENTRIES its messages."
       (should (<= (string-width line) (window-width))))))
 
 (ert-deftest claude-reader-test-btw ()
-  "A side question starts a named fork of the shown session."
+  "A side question starts a named fork of the shown session, in a reader.
+Quitting that reader shows the fork's terminal in its window."
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil "hello"))
-    (save-window-excursion
-      (let ((id (file-name-base claude-reader--transcript))
-            (directory default-directory)
-            (question "What's `this`?\n$HOME \"質問\"")
-            (command nil))
-        (cl-letf (((symbol-function 'ghostel-exec)
-                   (lambda (_buffer _shell args)
-                     (setq command (split-string-shell-command
-                                  (string-remove-suffix " || read -r _" (cadr args)))))))
-          (claude-reader-btw question)
+    (delete-other-windows)
+    (let ((id (file-name-base claude-reader--transcript))
+          (directory default-directory)
+          (original (selected-window))
+          (question "What's `this`?\n$HOME \"質問\"")
+          (command nil)
+          (terminal nil))
+      (cl-letf (((symbol-function 'ghostel-exec)
+                 (lambda (buffer _shell args)
+                   (setq terminal buffer
+                         command (split-string-shell-command
+                                  (string-remove-suffix " || read -r _"
+                                                        (cadr args))))))
+                ((symbol-function 'ghostel-foreground-pid) #'ignore)
+                ((symbol-function 'claude-reader--show-status) #'ignore))
+        (claude-reader-btw question)
+        (let ((reader (current-buffer)))
           (unwind-protect
-              (should (equal default-directory directory))
-            (kill-buffer)))
-        (should (equal (seq-take command 4)
-                       `("claude" "--resume" ,id "--fork-session")))
-        (should (equal (cadr (member "--name" command))
-                       "btw: What's `this`? $HOME \"質問\""))
-        (should (equal (last command 2) `("--" ,(concat question " "))))))
+              (progn
+                (should (derived-mode-p 'claude-reader-mode))
+                (should (eq (window-in-direction 'right original)
+                            (selected-window)))
+                (should (equal default-directory directory))
+                (should (eq (claude-reader-terminal) terminal))
+                (quit-window)
+                (should (eq (window-buffer) terminal))
+                (should (= (length (window-list)) 2)))
+            (kill-buffer reader)
+            (kill-buffer terminal))))
+      (should (equal command
+                     `("claude" "--resume" ,id "--fork-session"
+                       "--name" "btw: What's `this`? $HOME \"質問\""
+                       "--" ,(concat question " ")))))
+    (set-buffer (window-buffer))
     (setq claude-reader--agent-id "x")
     (should-error (claude-reader-btw "question") :type 'user-error)))
 
