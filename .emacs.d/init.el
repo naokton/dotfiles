@@ -1379,7 +1379,15 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
       (:filter-args (args) my/unadvised-newline)
     (if (eq (nth 1 args) #'newline)
         (cons (car args) (cons #'my/newline (nthcdr 2 args)))
-      args)))
+      args))
+  ;; Workaround for Emacs 31.1.90. A heading's node in a quote ends after the
+  ;; > of the next line (tree-sitter-markdown issue #248), whose text is then
+  ;; hidden as the heading's trailing whitespace.
+  (define-advice markdown-ts--fontify-atx-heading
+      (:around (fontify node &rest args) my/stay-in-node)
+    (save-restriction
+      (narrow-to-region (point-min) (treesit-node-end node))
+      (apply fontify node args))))
 
 (leaf makefile-gmake-mode
   :mode "[Mm]akefile\\'")
