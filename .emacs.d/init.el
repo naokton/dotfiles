@@ -1367,6 +1367,20 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
   ;; Show list markers in the text color, not in gray. Use fixed-pitch so
   ;; that the space after the marker is not narrow.
   (set-face-attribute 'markdown-ts-list-marker nil :inherit 'fixed-pitch)
+  ;; Workaround for Emacs 31.1.90. The link on a bare URL takes in a closing
+  ;; parenthesis or Japanese punctuation after it, and opens as mailto:.
+  (setq markdown-ts--bare-url-regexp
+        (rx-let ((url-char (not (any space "][(){}<>\"`|、。，．（）「」『』")))
+                 (parens (seq "(" (* url-char) ")")))
+          (rx word-start (or "http" "https" "ftp" "file") "://"
+              (* (or url-char parens "\\|"))
+              (or parens
+                  (not (any space "][(){}<>\"`|、。，．（）「」『』.,;:!?'*"))))))
+  (define-advice markdown-ts--make-link-button
+      (:filter-args (args) my/bare-url)
+    (pcase-let ((`(,beg ,end ,url) args))
+      (list beg end
+            (replace-regexp-in-string "\\`mailto:\\([a-z]+://\\)" "\\1" url))))
   ;; Workaround for Emacs 31.1.90. RET in a code block fails with
   ;; "number-or-marker-p, many" because ddskk advises `newline', and
   ;; `func-arity' of an advised function returns (0 . many).
