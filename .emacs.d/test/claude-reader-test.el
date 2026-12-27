@@ -640,6 +640,34 @@
           (execute-kbd-macro (kbd "TAB TAB"))
           (should (string-search "more lines" (claude-reader-test--visible))))))))
 
+;; A PNG of 1x1 pixel.
+(defconst claude-reader-test--image
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+
+(ert-deftest claude-reader-test-image-fits-window ()
+  "RET on an image fits it to the window, and RET again restores its size."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt
+        "u1" nil `[((type . "text")
+                    (text . ,(concat "[Image #1]" (claude-reader-test--lines 30))))
+                   ((type . "image")
+                    (source . ((data . ,claude-reader-test--image))))]))
+    (let* ((pos (claude-reader-test--find "Image #1"))
+           (image (get-char-property pos 'display))
+           (original (copy-sequence image)))
+      (goto-char pos)
+      (set-window-start nil (point-min))
+      (execute-kbd-macro (kbd "RET"))
+      (should (> (image-property image :width) (/ (window-body-width nil t) 2)))
+      (should (= (window-start) (point-min)))
+      (set-window-start nil pos)
+      (execute-kbd-macro (kbd "RET"))
+      (should (equal image original))
+      (should (= (window-start) pos))
+      ;; TAB still toggles the prompt's fold.
+      (execute-kbd-macro (kbd "TAB"))
+      (should (string-search "Show less" (claude-reader-test--visible))))))
+
 (ert-deftest claude-reader-test-tab-on-links-and-headings ()
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt

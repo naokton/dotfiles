@@ -1129,25 +1129,6 @@ the reader, the narrowest counts."
         ;; A fold that starts in a table lost its place.
         (mapc #'claude-reader--fit-fold (delete-dups folds))))))
 
-(defun claude-reader--insert-images (images labels)
-  "Insert IMAGES, base64 data, each on its own line shown in place of LABELS."
-  (seq-do-indexed
-   (lambda (data i)
-     (let ((beg (point))
-           (image (ignore-errors
-                    (create-image (base64-decode-string data) nil t
-                                  :max-width claude-reader-image-max-width
-                                  :max-height claude-reader-image-max-height))))
-       (insert (or (nth i labels) "Image") "\n")
-       (when image
-         (let ((ov (make-overlay beg (1- (point)))))
-           (overlay-put ov 'display image)
-           (overlay-put ov 'face 'claude-reader-image)
-           ;; Above the prompt's overlay, whose face would hide the box.
-           (overlay-put ov 'priority 1)
-           (overlay-put ov 'keymap image-map)))))
-   images))
-
 ;;; Folding
 
 ;; Folding changes no text, only an overlay's `invisible' property, so all
@@ -1358,6 +1339,53 @@ KEY is what `claude-reader--unfolded' has for it."
   "Move to the Nth previous button that no fold hides."
   (interactive "p")
   (claude-reader-next-button (- n)))
+
+(defun claude-reader--insert-images (images labels)
+  "Insert IMAGES, base64 data, each on its own line shown in place of LABELS."
+  (seq-do-indexed
+   (lambda (data i)
+     (let ((label (or (nth i labels) "Image"))
+           (image (ignore-errors
+                    (create-image (base64-decode-string data) nil t
+                                  :max-width claude-reader-image-max-width
+                                  :max-height claude-reader-image-max-height))))
+       (if image
+           (claude-reader--insert-button
+            label #'claude-reader--toggle-image
+            "Fit this image to the window, or restore its size"
+            ;; TAB from a link would get stuck here.
+            'skip t
+            'display image
+            'face 'claude-reader-image
+            'keymap (make-composed-keymap claude-reader-fold-button-map
+                                          image-map))
+         (insert label))
+       (insert "\n")))
+   images))
+
+(defun claude-reader--toggle-image (button)
+  "Fit BUTTON's image to the window, or restore its size.
+Its top edge stays where it is, or goes to the window's top if it is above."
+  (let* ((start (overlay-start button))
+         (at-top (eql (cdr (posn-x-y (posn-at-point start))) 0))
+         (image (overlay-get button 'display))
+         (fitted (image-property image :width)))
+    ;; With :width, the image can also grow; it has precedence over :max-width.
+    ;; Leave room for the box.
+    (setf (image-property image :width)
+          (unless fitted (- (window-body-width nil t) 2))
+          (image-property image :max-height)
+          (if fitted
+              claude-reader-image-max-height
+            (- (window-body-height nil t) 2)))
+    ;; Redisplay would scroll to a point that the image pushed out.
+    (goto-char start)
+    (if at-top
+        (progn (set-window-start nil start)
+               (set-window-vscroll nil 0 t))
+      ;; It would also scroll to an image whose bottom is out of the window,
+      ;; except in a window scrolled by pixels.
+      (set-window-vscroll nil (max 1 (window-vscroll nil t)) t))))
 
 (defun claude-reader--insert-prompt (text images time)
   "Insert the user's prompt TEXT, and IMAGES in place of its [Image #N] labels.
