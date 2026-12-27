@@ -30,7 +30,12 @@ fmt_days_hours() {
 }
 
 # percentage ramp: ramp <pct> <lo> <mid> <hi>  (hi at >=80, mid at >=50, lo below)
-ramp() { [ "$1" -ge 80 ] && printf '%b' "$4" || { [ "$1" -ge 50 ] && printf '%b' "$3" || printf '%b' "$2"; }; }
+ramp() {
+    if   [ "$1" -ge 80 ]; then printf '%b' "$4"
+    elif [ "$1" -ge 50 ]; then printf '%b' "$3"
+    else                       printf '%b' "$2"
+    fi
+}
 
 # percentage -> nearest single block character ▁▂▃▄▅▆▇█ on the track background
 # (at least ▁ above 0%)
@@ -63,7 +68,7 @@ make_bar() {
     printf '%b' "${color}${fill}${mid}${reset}${track}${pad}${reset}"
 }
 
-add() { [ -z "$out" ] && out+="$1" || out+="${sep}$1"; }
+add() { out+="${out:+$sep}$1"; }
 
 # rate-limit text: render_rl <pct> <reset_epoch> <format_fn> [budget]
 #   format_fn: function that formats the seconds until the reset.
@@ -71,12 +76,10 @@ add() { [ -z "$out" ] && out+="$1" || out+="${sep}$1"; }
 #   uses the share of today's 20% (from budget - 20 to budget) that is used.
 render_rl() {
     [ -z "$1" ] && return
-    local p c t=""
-    printf -v p "%.0f" "$1"
-    c=$p
-    [ -n "$4" ] && c=$(( (p - $4 + 20) * 5 ))
+    local c=$1 t=""
+    [ -n "$4" ] && c=$(( ($1 - $4 + 20) * 5 ))
     [ -n "$2" ] && [ "$2" -gt "$now" ] 2>/dev/null && t=$("$3" $(( $2 - now )))
-    printf '%s' "$(ramp "$c" "$cyan" "$yellow" "$red")$(pct_block "$p") ${p}%${4:+/$4%}${cyan}${t:+ (${t})}"
+    printf '%s' "$(ramp "$c" "$cyan" "$yellow" "$red")$(pct_block "$1") $1%${4:+/$4%}${cyan}${t:+ (${t})}"
 }
 
 # 7d budget: 20% for each weekday slot in the window, summed up to the current slot.
@@ -101,7 +104,7 @@ weekly_budget() {
     IFS= read -r model
     IFS= read -r effort
     IFS= read -r agent
-    IFS= read -r used
+    IFS= read -r ctx_pct
     IFS= read -r rl5
     IFS= read -r rl5_reset
     IFS= read -r rl7
@@ -113,10 +116,11 @@ weekly_budget() {
     IFS= read -r session_id
 } < <(
     jq -r <<<"$input" '
+        def pct: if . then rint else . end;
         [ .model.display_name, .effort.level, .agent.name,
-          .context_window.used_percentage,
-          .rate_limits.five_hour.used_percentage,  .rate_limits.five_hour.resets_at,
-          .rate_limits.seven_day.used_percentage,  .rate_limits.seven_day.resets_at,
+          (.context_window.used_percentage | pct),
+          (.rate_limits.five_hour.used_percentage | pct), .rate_limits.five_hour.resets_at,
+          (.rate_limits.seven_day.used_percentage | pct), .rate_limits.seven_day.resets_at,
           .context_window.current_usage.cache_read_input_tokens,
           .context_window.current_usage.cache_creation_input_tokens,
           (.workspace.current_dir // .cwd),
@@ -143,9 +147,6 @@ save() {
     [ "$saved" = "$2" ] || printf '%s\n' "$2" > "$1"
 }
 
-# rounded percentage, or "-" if unknown
-pct() { [ -n "$1" ] && printf '%.0f' "$1" || printf -- '-'; }
-
 if [ -n "$session_id" ] && [ -n "$model" ]; then
     reader_dir="$HOME/.cache/claude-reader"
     reader_file="$reader_dir/$session_id"
@@ -156,23 +157,24 @@ if [ -n "$session_id" ] && [ -n "$model" ]; then
     save "$reader_file" "$model_effort"
     # CONTEXT 5H 5H-RESET 7D 7D-RESET 7D-BUDGET
     save "$reader_file.usage" \
-         "$(pct "$used") $(pct "$rl5") ${rl5_reset:--} $(pct "$rl7") ${rl7_reset:--} ${budget:--}"
+         "${ctx_pct:--} ${rl5:--} ${rl5_reset:--} ${rl7:--} ${rl7_reset:--} ${budget:--}"
 fi
 
 # ===== Assemble =====
 out=""
 
 # Git: project dir + branch
+git_cwd() { git -C "$cwd" --no-optional-locks "$@"; }
 branch=""
-[ -n "$cwd" ] && branch=$(git -C "$cwd" --no-optional-locks symbolic-ref --short HEAD 2>/dev/null)
+[ -n "$cwd" ] && branch=$(git_cwd symbolic-ref --short HEAD 2>/dev/null)
 if [ -n "$branch" ]; then
-    proj=$(git -C "$cwd" --no-optional-locks rev-parse --show-toplevel 2>/dev/null)
+    proj=$(git_cwd rev-parse --show-toplevel 2>/dev/null)
     # Dirty markers (as in git-prompt.sh): * unstaged, + staged, % untracked
     dirty=""
-    git -C "$cwd" --no-optional-locks diff --no-ext-diff --quiet          || dirty+="*"
-    git -C "$cwd" --no-optional-locks diff --no-ext-diff --cached --quiet || dirty+="+"
-    git -C "$cwd" --no-optional-locks ls-files --others --exclude-standard --directory \
-        --no-empty-directory --error-unmatch -- ':/*' >/dev/null 2>&1    && dirty+="%"
+    git_cwd diff --no-ext-diff --quiet          || dirty+="*"
+    git_cwd diff --no-ext-diff --cached --quiet || dirty+="+"
+    git_cwd ls-files --others --exclude-standard --directory \
+        --no-empty-directory --error-unmatch -- ':/*' >/dev/null 2>&1 && dirty+="%"
     add "${i_folder} ${proj##*/} ${i_branch} ${branch}${dirty:+${orange}${dirty}${cyan}}"
 elif [ -n "$cwd" ]; then
     add "${i_folder} ${cwd##*/}"
@@ -181,8 +183,7 @@ fi
 # Model block — model + effort + agent + context%, grouped as one unit
 mblock="$model_effort"
 [ -n "$agent" ]  && mblock+="${mblock:+ }agent:${agent}"
-if [ -n "$used" ]; then
-    printf -v ctx_pct "%.0f" "$used"
+if [ -n "$ctx_pct" ]; then
     ctx_color=$(ramp "$ctx_pct" "$cyan" "$orange" "$red")
     mblock+="${mblock:+ }$(make_bar "$ctx_pct" "$ctx_color") ${ctx_color}${ctx_pct}%${cyan}"
 fi
