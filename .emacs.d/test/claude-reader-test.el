@@ -1272,9 +1272,8 @@ META is what its .meta.json has, and ENTRIES its messages."
     (should (claude-reader-test--shown-p "good"))))
 
 (ert-deftest claude-reader-test-status-line ()
-  (let* ((claude-reader--model-directory (make-temp-file "claude-reader-test" t))
-         (model (expand-file-name "id" claude-reader--model-directory))
-         (usage (expand-file-name "id.usage" claude-reader--model-directory))
+  (let* ((claude-reader--status-directory (make-temp-file "claude-reader-test" t))
+         (status (expand-file-name "id.json" claude-reader--status-directory))
          (now (floor (float-time))))
     (unwind-protect
         (claude-reader-test--with-reader
@@ -1282,10 +1281,13 @@ META is what its .meta.json has, and ENTRIES its messages."
           (setq claude-reader--session-id "id")
           (claude-reader--update)
           (should (equal (claude-reader--header-line) " 1/1"))
-          (write-region "Opus 5.6 high\n" nil model nil 'silent)
-          (write-region (format "85 30 %d 55 %d 60\n"
-                                (+ now 16230) (+ now 277230))
-                        nil usage nil 'silent)
+          (write-region (json-serialize
+                         `((model . "Opus 5.6 high")
+                           (context . 85)
+                           (five_hour . ((used . 30) (resets_at . ,(+ now 16230))))
+                           (seven_day . ((used . 55) (resets_at . ,(+ now 277230))
+                                         (budget . 60)))))
+                        nil status nil 'silent)
           (claude-reader--update)
           (should (equal claude-reader--mode-line-info
                          "  Opus 5.6 high  85%"))
@@ -1300,12 +1302,17 @@ META is what its .meta.json has, and ENTRIES its messages."
                    0 (length claude-reader--mode-line-info) 'display nil
                    claude-reader--mode-line-info))
           ;; A limit that was reset since it was saved is out of date.
-          (write-region (format "- 30 %d - - -\n" (- now 1))
-                        nil usage nil 'silent)
+          (write-region (json-serialize
+                         `((model . "Opus 5.6 high")
+                           (context . :null)
+                           (five_hour . ((used . 30) (resets_at . ,(- now 1))))
+                           (seven_day . ((used . :null) (resets_at . :null)
+                                         (budget . :null)))))
+                        nil status nil 'silent)
           (claude-reader--update)
           (should (equal claude-reader--mode-line-info "  Opus 5.6 high"))
           (should (equal (claude-reader--header-line) " 1/1")))
-      (delete-directory claude-reader--model-directory t))))
+      (delete-directory claude-reader--status-directory t))))
 
 (ert-deftest claude-reader-test-context-levels ()
   (pcase-dolist (`(,context ,face) '((49 nil)
@@ -1317,14 +1324,16 @@ META is what its .meta.json has, and ENTRIES its messages."
 
 (ert-deftest claude-reader-test-limit-levels ()
   "The 7d limit's level is that of the used share of today's 20%."
-  (pcase-dolist (`(,saved ,face)
-                 '(("- 49 - - - -" nil)
-                   ("- 50 - - - -" claude-reader-usage-high)
-                   ("- 80 - - - -" claude-reader-usage-very-high)
-                   ("- - - 69 - 80" nil)
-                   ("- - - 70 - 80" claude-reader-usage-high)
-                   ("- - - 76 - 80" claude-reader-usage-very-high)))
-    (should (eq (get-text-property 0 'face (cdr (claude-reader--parse-usage saved)))
+  (pcase-dolist (`(,used ,budget ,face)
+                 '((49 nil nil)
+                   (50 nil claude-reader-usage-high)
+                   (80 nil claude-reader-usage-very-high)
+                   (69 80 nil)
+                   (70 80 claude-reader-usage-high)
+                   (76 80 claude-reader-usage-very-high)))
+    (should (eq (get-text-property 0 'face (claude-reader--format-limit
+                                            `((used . ,used) (budget . ,budget))
+                                            #'ignore))
                 face))))
 
 (ert-deftest claude-reader-test-reader-name ()

@@ -140,24 +140,18 @@ model_effort="${model}${effort:+${model:+ }$effort}"
 # ===== Save the model, effort and usage for claude-reader.el =====
 # No other file has a change made in the model picker until the next reply.
 
-# save <file> <line>: write only a changed line
-save() {
-    local saved=""
-    [ -e "$1" ] && IFS= read -r saved < "$1"
-    [ "$saved" = "$2" ] || printf '%s\n' "$2" > "$1"
-}
-
 if [ -n "$session_id" ] && [ -n "$model" ]; then
     reader_dir="$HOME/.cache/claude-reader"
-    reader_file="$reader_dir/$session_id"
+    reader_file="$reader_dir/$session_id.json"
     if [ ! -e "$reader_file" ]; then
         mkdir -p "$reader_dir"
         find "$reader_dir" -type f -mtime +30 -delete
     fi
-    save "$reader_file" "$model_effort"
-    # CONTEXT 5H 5H-RESET 7D 7D-RESET 7D-BUDGET
-    save "$reader_file.usage" \
-         "${ctx_pct:--} ${rl5:--} ${rl5_reset:--} ${rl7:--} ${rl7_reset:--} ${budget:--}"
+    printf -v status '{"model":"%s","context":%s,"five_hour":{"used":%s,"resets_at":%s},"seven_day":{"used":%s,"resets_at":%s,"budget":%s}}' \
+        "$model_effort" "${ctx_pct:-null}" "${rl5:-null}" "${rl5_reset:-null}" \
+        "${rl7:-null}" "${rl7_reset:-null}" "${budget:-null}"
+    [ -e "$reader_file" ] && IFS= read -r saved < "$reader_file"
+    [ "$saved" = "$status" ] || printf '%s\n' "$status" > "$reader_file"
 fi
 
 # ===== Assemble =====

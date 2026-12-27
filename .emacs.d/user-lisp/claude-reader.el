@@ -31,9 +31,8 @@
 ;; notification of that subagent only points to the message.
 ;;
 ;; .claude/statusline-command.sh of the dotfiles repository saves the current
-;; model and effort, for the mode line, in ~/.cache/claude-reader/SESSION-ID,
-;; and the context and rate limit usage in SESSION-ID.usage: the context for
-;; the mode line, and the rate limits for the header line.
+;; model and effort and the context usage, for the mode line, and the rate limit
+;; usage, for the header line, in ~/.cache/claude-reader/SESSION-ID.json.
 ;;
 ;; Its tests are in .emacs.d/test/claude-reader-test.el of the dotfiles
 ;; repository, which says how to run them.
@@ -132,7 +131,7 @@ turn's duration in the table of contents.")
 (defconst claude-reader--prompt-columns 80
   "Columns that count as one line of a prompt, whatever the window's width.")
 
-(defvar claude-reader--model-directory "~/.cache/claude-reader/"
+(defvar claude-reader--status-directory "~/.cache/claude-reader/"
   "Where the status line command saves the model and usage of each session.")
 
 (defvar claude-reader--timer nil)
@@ -320,14 +319,6 @@ relative to."
           (parent (claude-reader--agent-directory parent))
           (t (or claude-reader--session-directory default-directory)))))
 
-(defun claude-reader--read-saved (name)
-  "Return the text that the status line command saved as NAME, or nil."
-  (ignore-errors
-    (with-temp-buffer
-      (insert-file-contents
-       (expand-file-name name claude-reader--model-directory))
-      (string-trim (buffer-string)))))
-
 (defun claude-reader--bar (percent face)
   "Return a space that shows as a bar filled to PERCENT, in FACE's color.
 FACE nil means `shadow'."
@@ -359,53 +350,45 @@ Either can be nil.  The usage has a bar where Emacs can show SVG images."
                  (concat (claude-reader--bar context face) " "))
                (propertize (format "%d%%" context) 'face face))))))
 
-(defun claude-reader--format-limit (percent reset budget format-left)
-  "Return the header line's text of a rate limit used to PERCENT, or nil.
-RESET, BUDGET and PERCENT can be nil.  FORMAT-LEFT formats the seconds
-until RESET.  A limit whose RESET has passed is left out, as out of date."
-  (let ((left (and reset (- reset (floor (float-time))))))
-    (when (and percent (> (or left 1) 0))
-      (propertize
-       (concat (format "%d%%" percent)
-               (when budget (format "/%d%%" budget))
-               (when left (format " (%s)" (funcall format-left left))))
-       ;; With a budget, how much of today's 20% is used.
-       'face (claude-reader--usage-face
-              (if budget (* 5 (+ percent (- budget) 20)) percent))))))
+(defun claude-reader--format-limit (limit format-left)
+  "Return the header line's text of a rate LIMIT, or nil.
+LIMIT is an alist of the percentage used, resets_at and today's budget,
+any of which can be nil.  FORMAT-LEFT formats the seconds until the reset.
+A limit that was reset since it was saved is left out, as out of date."
+  (let-alist limit
+    (let ((left (and .resets_at (- .resets_at (floor (float-time))))))
+      (when (and .used (> (or left 1) 0))
+        (propertize
+         (concat (format "%d%%" .used)
+                 (when .budget (format "/%d%%" .budget))
+                 (when left (format " (%s)" (funcall format-left left))))
+         ;; With a budget, how much of today's 20% is used.
+         'face (claude-reader--usage-face
+                (if .budget (* 5 (+ .used (- .budget) 20)) .used)))))))
 
-(defun claude-reader--parse-usage (saved)
-  "Return (CONTEXT . LIMITS) of the usage SAVED by the status line command.
-SAVED is \"CONTEXT 5H 5H-RESET 7D 7D-RESET 7D-BUDGET\", with - for unknown.
-CONTEXT is a percentage or nil, and LIMITS the header line's text of the
-rate limits."
-  (pcase-let ((`(,context ,five ,five-reset ,week ,week-reset ,budget)
-               (mapcar (lambda (field)
-                         (and (not (equal field "-")) (string-to-number field)))
-                       (split-string saved))))
-    (cons context
-          (string-join
-           (delq nil
-                 (list (claude-reader--format-limit
-                        five five-reset nil
-                        (lambda (left) (format "%.1fh" (/ (/ left 360) 10.0))))
-                       (claude-reader--format-limit
-                        week week-reset budget
-                        (lambda (left) (format-seconds "%dd%hh" left)))))
-           "  "))))
+(defun claude-reader--format-limits (five-hour seven-day)
+  "Return the header line's text of the FIVE-HOUR and SEVEN-DAY rate limits."
+  (string-join
+   (delq nil
+         (list (claude-reader--format-limit
+                five-hour (lambda (left) (format "%.1fh" (/ (/ left 360) 10.0))))
+               (claude-reader--format-limit
+                seven-day (lambda (left) (format-seconds "%dd%hh" left)))))
+   "  "))
 
 (defun claude-reader--update-status-line ()
   "Take the model and the usage that the status line command saved."
   (when-let* ((id claude-reader--session-id))
-    (pcase-let* ((`(,context . ,limits)
-                  (claude-reader--parse-usage
-                   (or (claude-reader--read-saved (concat id ".usage")) "")))
-                 (info (claude-reader--format-mode-line
-                        (claude-reader--read-saved id) context)))
-      (unless (and (equal-including-properties info claude-reader--mode-line-info)
-                   (equal-including-properties limits claude-reader--limits))
-        (setq claude-reader--mode-line-info info
-              claude-reader--limits limits)
-        (force-mode-line-update)))))
+    (let-alist (claude-reader--read-json
+                (expand-file-name (concat id ".json")
+                                  claude-reader--status-directory))
+      (let ((info (claude-reader--format-mode-line .model .context))
+            (limits (claude-reader--format-limits .five_hour .seven_day)))
+        (unless (and (equal-including-properties info claude-reader--mode-line-info)
+                     (equal-including-properties limits claude-reader--limits))
+          (setq claude-reader--mode-line-info info
+                claude-reader--limits limits)
+          (force-mode-line-update))))))
 
 ;;; Transcript parsing
 
