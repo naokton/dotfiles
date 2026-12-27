@@ -1610,30 +1610,37 @@ messages again."
     (put-text-property beg (1+ beg) 'claude-reader-done label)
     (setq claude-reader--working nil)))
 
+(defun claude-reader--start-work (kind role time)
+  "Start work at TIME, or go on with the last, if a part starts a turn.
+KIND and ROLE are the part's.  Going on removes the line of the last end."
+  (cond
+   ((not (memq kind '(prompt event))))
+   ((memq role '(command result)))
+   ;; What comes while Claude works joins that work.
+   ((and claude-reader--working (or (eq kind 'event) (eq role 'queued))))
+   ;; A turn that an event starts, as a subagent's report, goes on with the
+   ;; work: the last turn's end was only a pause.  Remove its line, with the
+   ;; newline before it, and time the work from its prompt still.
+   ((and (eq kind 'event) (eq claude-reader--last-kind 'done))
+    (claude-reader--truncate
+     (max (point-min)
+          (1- (prop-match-beginning
+               (claude-reader--last-mark 'claude-reader-done
+                                         (point-min) (point-max))))))
+    (setq claude-reader--working t))
+   (t
+    (setq claude-reader--work-start (and time (date-to-time time))
+          claude-reader--turn-model nil
+          claude-reader--working t))))
+
 (defun claude-reader--insert-part (kind text &optional images time role report)
   "Insert the part TEXT of KIND at the end of the buffer.
 IMAGES are a prompt's pasted images.  TIME is when a prompt was sent, an
 event came or a turn ended.  ROLE and REPORT are as
 `claude-reader--entry-parts' says.
 Return where the text of a prompt or reply starts, or nil for other kinds."
+  (claude-reader--start-work kind role time)
   (goto-char (point-max))
-  (when (and (memq kind '(prompt event)) (not (memq role '(command result))))
-    (if (and (eq kind 'event) (eq claude-reader--last-kind 'done))
-        ;; A turn that an event starts, as a subagent's report, goes on
-        ;; with the work: the last turn's end was only a pause.  Remove
-        ;; its line, with the newline before it, and time the work from
-        ;; its prompt still.
-        (claude-reader--truncate
-         (max (point-min)
-              (1- (prop-match-beginning
-                   (claude-reader--last-mark 'claude-reader-done
-                                             (point-min) (point-max))))))
-      ;; What comes while Claude works joins that work.
-      (unless (and claude-reader--working
-                   (or (eq kind 'event) (eq role 'queued)))
-        (setq claude-reader--work-start (and time (date-to-time time))
-              claude-reader--turn-model nil)))
-    (setq claude-reader--working t))
   ;; Consecutive tool lines form one list; any other part is its own block.
   (cond ((bobp))
         ((eq kind 'prompt)

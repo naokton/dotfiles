@@ -1198,7 +1198,9 @@ META is what its .meta.json has, and ENTRIES its messages."
        (claude-reader-test--done "d1" "u1" "10:01:00")
        (claude-reader-test--event "u2" "d1" "report" "10:09:00")
        (claude-reader-test--done "d2" "u2" "10:10:00"))
-    (should (equal (claude-reader-test--ends) '("10m 0s")))))
+    (should (equal (claude-reader-test--ends) '("10m 0s")))
+    ;; No empty line is left of the first end.
+    (should (string-search "work\n\n↳ report\n\n✓" (claude-reader-test--text)))))
 
 (ert-deftest claude-reader-test-one-end-after-thinking ()
   "The thinking of a turn's last message, an entry of its own, adds no end."
