@@ -1994,10 +1994,6 @@ In a reader buffer, quit it."
       (user-error (substitute-command-keys
                    "This session has no terminal: \\<claude-reader-mode-map>\\[claude-reader-show-terminal] resumes it in a new one"))))
 
-(defun claude-reader-session-id ()
-  "Return the id of the terminal's current session, or nil if not known yet."
-  claude-reader--session-id)
-
 (defun claude-reader--shown-session-id ()
   (file-name-base (or claude-reader--transcript
                       (user-error "This reader has no session yet"))))
