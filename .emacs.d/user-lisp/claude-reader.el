@@ -187,7 +187,7 @@ HH:MM it was sent.")
   "o" #'claude-reader-open-agent
   "p" #'claude-reader-previous-prompt
   "q" #'quit-window
-  "TAB" #'claude-reader-toggle-prompt
+  "TAB" #'claude-reader-toggle-fold
   "<remap> <forward-button>" #'claude-reader-next-button
   "<remap> <backward-button>" #'claude-reader-previous-button)
 
@@ -1197,7 +1197,7 @@ the reader, the narrowest counts."
 
 (defvar-keymap claude-reader-fold-button-map
   :parent button-map
-  "TAB" #'claude-reader-toggle-prompt)
+  "TAB" #'claude-reader-toggle-fold)
 
 (defun claude-reader--fold-start (beg end)
   "Return where to fold the text from BEG to END, and how many lines that hides.
@@ -1366,7 +1366,7 @@ UUID is the transcript entry's."
   (when (mouse-event-p last-command-event)
     (select-window (posn-window (event-start last-command-event)))))
 
-(defun claude-reader-toggle-prompt ()
+(defun claude-reader-toggle-fold ()
   "Fold or unfold the message at point, or else cycle the heading there."
   (interactive)
   (if-let* ((fold (get-char-property (point) 'claude-reader-fold)))
