@@ -60,31 +60,19 @@
                            (claude-reader-history--root))))
       (goto-char next))))
 
-(defun claude-reader-history--titles (&optional files)
-  "Return a hash table from transcripts to (RANK . TITLE), of the highest rank.
-The transcripts are FILES, or all if nil."
+(defun claude-reader-history--titles ()
+  "Return a hash table from transcripts to titles.
+The titles are as `claude-reader--newer-title' returns them."
   (let ((titles (make-hash-table :test #'equal)))
     (with-temp-buffer
       (claude-reader-history--rg
-       files "--regexp=^\\{\"type\":\"(custom-title|ai-title|last-prompt)\",\"(customTitle|aiTitle|lastPrompt)\":")
+       nil "--regexp=^\\{\"type\":\"(custom-title|ai-title|last-prompt)\"")
       (claude-reader-history--each-line
        (lambda (file)
-         (when-let* ((entry (ignore-errors (claude-reader--parse-entry)))
-                     (title (seq-some (pcase-lambda (`(,key . ,rank))
-                                        (when-let* ((text (alist-get key entry)))
-                                          (cons rank text)))
-                                      '((customTitle . 2) (aiTitle . 1) (lastPrompt . 0))))
-                     ((>= (car title) (car (gethash file titles '(0))))))
-           (puthash file title titles)))))
+         (when-let* ((entry (ignore-errors (claude-reader--parse-entry))))
+           (puthash file (claude-reader--newer-title (gethash file titles) entry)
+                    titles)))))
     titles))
-
-(defun claude-reader-history-title (file &optional titles)
-  "Return the title of the transcript FILE, or nil when it has none.
-TITLES is from `claude-reader-history--titles', if already at hand."
-  (when-let* ((title (cdr (gethash file (or titles
-                                            (claude-reader-history--titles
-                                             (list file)))))))
-    (truncate-string-to-width (string-clean-whitespace title) 100 nil nil "…")))
 
 (defun claude-reader-history--directories ()
   "Return a hash table from transcripts to the directory each started in."
@@ -110,7 +98,7 @@ TITLES is from `claude-reader-history--titles', if already at hand."
                    ((not (string-prefix-p "agent-" (file-name-nondirectory file)))))
          (push (list :file file
                      :time (file-attribute-modification-time attributes)
-                     :title (or (claude-reader-history-title file titles)
+                     :title (or (cdr (gethash file titles))
                                 "(untitled)")
                      :directory directory)
                sessions)))

@@ -1327,33 +1327,49 @@ META is what its .meta.json has, and ENTRIES its messages."
     (should (eq (get-text-property 0 'face (cdr (claude-reader--parse-usage saved)))
                 face))))
 
-(defun claude-reader-test--reader-name (title id)
-  "Return the name of the reader of a new terminal, titled TITLE, that runs ID."
-  (let ((terminal (generate-new-buffer (format "*ghostel: %s*" title))))
+(ert-deftest claude-reader-test-reader-name ()
+  "Before the first message, a reader is named by its terminal's title."
+  (let ((terminal (generate-new-buffer "*ghostel: Fix the bug*"))
+        (reader nil))
     (unwind-protect
         (cl-letf (((symbol-function 'claude-reader-terminal-session-id)
-                   (lambda (_) id))
+                   (lambda (_) "no-transcript-yet"))
                   ((symbol-function 'claude-reader--show-status) #'ignore))
-          (let ((reader (claude-reader--buffer-for terminal)))
-            (prog1 (buffer-name reader)
-              (kill-buffer reader))))
+          (setq reader (claude-reader--buffer-for terminal))
+          (should (equal (buffer-name reader) "*Claude reader: Fix the bug*")))
+      (when reader (kill-buffer reader))
       (kill-buffer terminal))))
 
-(ert-deftest claude-reader-test-reader-name ()
-  (should (equal (claude-reader-test--reader-name "Fix the bug" "no-transcript-yet")
-                 "*Claude reader: Fix the bug*")))
+(ert-deftest claude-reader-test-name-follows-title ()
+  "The reader is named by the title that the user gave, or else the last one."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "hello"))
+    (pcase-dolist (`(,type ,key ,title ,name)
+                   '(("last-prompt" lastPrompt "hello" "hello")
+                     ("ai-title" aiTitle "Greeting" "Greeting")
+                     ("last-prompt" lastPrompt "bye" "Greeting")
+                     ("custom-title" customTitle "名前" "名前")
+                     ("custom-title" customTitle "" "名前")
+                     ("ai-title" aiTitle "Farewell" "名前")))
+      (claude-reader-test--add
+       (concat (json-serialize `((type . ,type) (,key . ,title))) "\n"))
+      (should (equal (buffer-name) (format "*Claude reader: %s*" name))))))
 
 (ert-deftest claude-reader-test-new-session-in-terminal ()
-  "A new session empties the reader before it has a transcript."
+  "A new session empties and renames the reader before it has a transcript."
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil "hello"))
     (let ((session (make-temp-file "session" nil nil
-                                   "{\"sessionId\":\"no-transcript-yet\"}")))
+                                   "{\"sessionId\":\"no-transcript-yet\"}"))
+          (terminal (generate-new-buffer "*ghostel: Claude Code*")))
       (unwind-protect
           (cl-letf (((symbol-function 'claude-reader--session-file)
                      (lambda (_) session)))
+            (setq claude-reader--terminal terminal)
             (claude-reader--update)
-            (should-not (claude-reader-test--shown-p "hello")))
+            (should-not (claude-reader-test--shown-p "hello"))
+            (should (equal (buffer-name) "*Claude reader: Claude Code*")))
+        (kill-buffer terminal)
         (delete-file session)))))
 
 (ert-deftest claude-reader-test-header-line-percent ()

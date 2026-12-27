@@ -19,8 +19,8 @@
 ;; A past session, opened from claude-reader-history.el, has no terminal
 ;; until `claude-reader-show-terminal' resumes it in a new one.
 ;;
-;; A reader of a terminal has the session's title of claude-reader-history's
-;; list in its name.  Finding it needs ripgrep.
+;; A reader has the session's title in its name, as claude-reader-history's
+;; list shows it, and the name follows the title and the terminal's session.
 ;;
 ;; Claude Code saves the fork that `claude-reader-btw' asks in as a session of
 ;; its own, named "btw: QUESTION".
@@ -57,9 +57,6 @@
 (autoload 'ghostel--goto-file-location "ghostel-links")
 (autoload 'ghostel-exec "ghostel")
 (defvar ghostel-program-status)
-
-;; Not required: claude-reader-history.el requires this file.
-(autoload 'claude-reader-history-title "claude-reader-history")
 
 (defgroup claude-reader nil
   "Read Claude Code messages in a variable-pitch buffer."
@@ -147,6 +144,8 @@ It is nil for a past session that was not resumed.")
   "The id of the terminal's session, as its session file names it.")
 (defvar-local claude-reader--transcript nil
   "The transcript file shown, or nil before one is found.")
+(defvar-local claude-reader--title nil
+  "The session's title, as `claude-reader--newer-title' returns it.")
 (defvar-local claude-reader--offset 0
   "Bytes of `claude-reader--transcript' already shown.")
 (defvar-local claude-reader--last-kind nil
@@ -442,6 +441,20 @@ A partly written last line is left for the next read."
               (error (goto-char start)
                      (forward-line 1)))))
         (cons (nreverse entries) (+ offset (1- end)))))))
+
+(defun claude-reader--newer-title (title entry)
+  "Return the title that ENTRY gives its session, or TITLE if it has none.
+A title is (RANK . TEXT), and one of a lower rank does not replace TITLE."
+  (pcase-let ((`(,rank . ,text)
+               (pcase (alist-get 'type entry)
+                 ("custom-title" (cons 2 (alist-get 'customTitle entry)))
+                 ("ai-title" (cons 1 (alist-get 'aiTitle entry)))
+                 ("last-prompt" (cons 0 (alist-get 'lastPrompt entry))))))
+    ;; Claude Code also writes empty custom titles.
+    (if (and text (not (string-blank-p text)) (>= rank (or (car title) 0)))
+        (cons rank (truncate-string-to-width
+                    (string-clean-whitespace text) 100 nil nil "…"))
+      title)))
 
 (defun claude-reader--tool-summary (block)
   "Return a one-line summary of the tool_use BLOCK."
@@ -1746,6 +1759,17 @@ next read starts after it."
          (claude-reader--truncate (min end (point-max)))
          (message "claude-reader: skipped a transcript entry: %S" err))))))
 
+(defun claude-reader--buffer-name (title)
+  (format "*Claude reader: %s*" title))
+
+(defun claude-reader--update-title (entries)
+  "Name the reader by the title that transcript ENTRIES give, if it is new."
+  (let ((title (seq-reduce #'claude-reader--newer-title entries
+                           claude-reader--title)))
+    (unless (equal title claude-reader--title)
+      (setq claude-reader--title title)
+      (rename-buffer (claude-reader--buffer-name (cdr title)) t))))
+
 (defun claude-reader--append-new (size)
   "Append the transcript lines written since the last read, up to byte SIZE.
 When they start a branch, show the transcript again from its start,
@@ -1768,6 +1792,7 @@ without the branches left, and keep the windows where they are."
             (pcase-setq `(,parents . ,last)
                         (claude-reader--branch-parents entries nil)))
           (setq claude-reader--last-uuid last)
+          (claude-reader--update-title entries)
           (when (zerop claude-reader--offset)
             (setq entries (claude-reader--current-entries entries parents))))
         (save-excursion
@@ -1792,6 +1817,7 @@ without the branches left, and keep the windows where they are."
     (unless (eq parser treesit-primary-parser)
       (treesit-parser-delete parser)))
   (setq claude-reader--transcript transcript
+        claude-reader--title nil
         claude-reader--offset 0
         claude-reader--last-kind nil
         claude-reader--work-start nil
@@ -1807,6 +1833,11 @@ without the branches left, and keep the windows where they are."
   "Follow the terminal's session and append new transcript lines."
   (let ((transcript (claude-reader--current-transcript)))
     (unless (equal transcript claude-reader--transcript)
+      ;; At the first transcript, keep the name that `claude-reader-btw' gave.
+      (when claude-reader--transcript
+        (rename-buffer (claude-reader--buffer-name
+                        (claude-reader--terminal-title claude-reader--terminal))
+                       t))
       (claude-reader--reset transcript)))
   (claude-reader--update-status-line)
   (when-let* ((transcript claude-reader--transcript)
@@ -1869,20 +1900,18 @@ without the branches left, and keep the windows where they are."
                      (not (buffer-live-p claude-reader--terminal)))))
             (claude-reader--buffers)))
 
-(defun claude-reader--new-reader (name terminal)
-  "Return a new reader buffer named for NAME, of the ghostel buffer TERMINAL."
-  (with-current-buffer (generate-new-buffer (format "*Claude reader: %s*" name))
+(defun claude-reader--new-reader (title terminal)
+  "Return a new reader buffer, named by TITLE, of the ghostel buffer TERMINAL."
+  (with-current-buffer (generate-new-buffer (claude-reader--buffer-name title))
     (claude-reader-mode)
     ;; After the mode: `kill-all-local-variables' would clear it.
     (claude-reader--attach terminal)
     (current-buffer)))
 
-(defun claude-reader--terminal-title (terminal transcript)
-  "Return the title of TERMINAL's session, whose file is TRANSCRIPT or nil."
-  (or (and transcript (claude-reader-history-title transcript))
-      ;; Before the first message: TITLE of "*ghostel: TITLE*".
-      (string-trim (buffer-name terminal)
-                   "\\*\\(?:ghostel: \\)?" "\\*\\(?:<[0-9]+>\\)?")))
+(defun claude-reader--terminal-title (terminal)
+  "Return TITLE of TERMINAL's buffer name, \"*ghostel: TITLE*\"."
+  (string-trim (buffer-name terminal)
+               "\\*\\(?:ghostel: \\)?" "\\*\\(?:<[0-9]+>\\)?"))
 
 (defun claude-reader--buffer-for (terminal)
   "Return the reader buffer of the ghostel buffer TERMINAL, creating it if needed."
@@ -1896,7 +1925,7 @@ without the branches left, and keep the windows where they are."
               (claude-reader--attach terminal)
               (current-buffer))
           (claude-reader--new-reader
-           (claude-reader--terminal-title terminal transcript) terminal)))))
+           (claude-reader--terminal-title terminal) terminal)))))
 
 (defun claude-reader--show (reader)
   (with-current-buffer reader (claude-reader--update))
@@ -1912,7 +1941,7 @@ without the branches left, and keep the windows where they are."
 
 (defun claude-reader--transcript-buffer (transcript title directory)
   "Return a new reader buffer, without a terminal, of the file TRANSCRIPT."
-  (with-current-buffer (generate-new-buffer (format "*Claude reader: %s*" title))
+  (with-current-buffer (generate-new-buffer (claude-reader--buffer-name title))
     (claude-reader-mode)
     (setq default-directory (if (file-directory-p directory)
                                 (file-name-as-directory directory)
