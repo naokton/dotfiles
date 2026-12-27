@@ -455,10 +455,10 @@ A partly written last line is left for the next read."
               (concat ": " (truncate-string-to-width
                             (string-clean-whitespace detail) 100 nil nil "…"))))))
 
-(defun claude-reader--tool-result-p (content)
-  "Return non-nil if the user message CONTENT holds tool results."
+(defun claude-reader--has-block-p (content type)
+  "Return non-nil if the message CONTENT has a block of TYPE."
   (and (listp content)
-       (seq-some (lambda (b) (equal (alist-get 'type b) "tool_result"))
+       (seq-some (lambda (block) (equal (alist-get 'type block) type))
                  content)))
 
 (defun claude-reader--prompt (content time human &optional role)
@@ -471,7 +471,7 @@ turn; unlike a skill's, its message is not marked as HUMAN.  Return nil
 if the user sent nothing: tool results, <system-reminder> blocks the
 harness attaches and, unless HUMAN says the user typed the message,
 harness messages such as <local-command-stdout> are not the user's."
-  (unless (claude-reader--tool-result-p content)
+  (unless (claude-reader--has-block-p content "tool_result")
     (let* ((blocks (if (stringp content)
                        (list `((type . "text") (text . ,content)))
                      content))
@@ -571,17 +571,45 @@ Return nil for one whose report came as a message."
     (list 'event (claude-reader--finished id (alist-get 'agentType result))
           nil time 'result (cons id reply))))
 
+(defun claude-reader--block-part (block entry)
+  "Return the part to show for BLOCK of Claude's message ENTRY, or nil."
+  (pcase (alist-get 'type block)
+    ((or "text"
+         ;; A progress update Claude writes while it works, which the TUI
+         ;; shows as a "summary".  Other thinking is empty.
+         (and "thinking" (guard (alist-get 'staysIfReplyIsCut entry))))
+     (let ((text (string-trim (or (alist-get 'text block)
+                                  (alist-get 'thinking block)
+                                  ""))))
+       (unless (string-empty-p text) (list 'text text))))
+    ("tool_use"
+     (cond
+      ;; A subagent's report, which its conversation ends with.
+      ((equal (alist-get 'name block) "SubagentHandback")
+       (when-let* ((report (alist-get 'message (alist-get 'input block))))
+         (list 'text (string-trim report))))
+      (claude-reader-show-tools
+       (list 'tool (claude-reader--tool-summary block)))))))
+
+(defun claude-reader--turn-end-p (entry)
+  "Return non-nil if ENTRY, Claude's message, ends a turn.
+Claude Code records the end itself, as turn_duration, only in its TUI."
+  (let ((message (alist-get 'message entry)))
+    (and (or (equal (alist-get 'stop_reason message) "end_turn")
+             (alist-get 'isApiErrorMessage entry))
+         ;; A message's thinking has an entry of its own, before the text's.
+         (claude-reader--has-block-p (alist-get 'content message) "text"))))
+
 (defun claude-reader--entry-parts (entry)
   "Return the parts of transcript ENTRY to show, as (KIND TEXT) lists.
 A prompt's list is (prompt TEXT IMAGES TIME ROLE): TIME is the ISO 8601
 time the user sent it, and ROLE is command as `claude-reader--prompt'
-says, queued for one sent while Claude was working, or nil.  A turn's end
-has its TIME too: (done MILLISECONDS nil TIME).  An event's is
+says, queued for one sent while Claude was working, or nil.  An event's is
 \(event TEXT nil TIME ROLE REPORT): REPORT is (AGENT-ID . REPLY) or nil,
 and ROLE is result for a report that starts no turn: one that Claude
 waited for, or one handed back while it worked.  Any other event starts a
-turn, as a prompt does.  An interrupt, (interrupted nil nil TIME),
-ends a turn that the user stopped, which has no end of its own."
+turn, as a prompt does.  A turn's end is (done nil nil TIME), or
+\(interrupted nil nil TIME) if the user stopped it."
   (let* ((content (alist-get 'content (alist-get 'message entry)))
          (time (alist-get 'timestamp entry))
          (origin (alist-get 'origin entry))
@@ -637,32 +665,11 @@ ends a turn that the user stopped, which has no end of its own."
                                    prompt time human 'queued)))))
               (list part))))
          ("assistant"
-          (seq-keep
-           (lambda (block)
-             (pcase (alist-get 'type block)
-               ((or "text"
-                    ;; A progress update Claude writes while it works, which
-                    ;; the TUI shows as a "summary".  Other thinking is empty.
-                    (and "thinking" (guard (alist-get 'staysIfReplyIsCut entry))))
-                (let ((text (string-trim (or (alist-get 'text block)
-                                             (alist-get 'thinking block)
-                                             ""))))
-                  (unless (string-empty-p text) (list 'text text))))
-               ("tool_use"
-                (cond
-                 ;; A subagent's report, which its conversation ends with.
-                 ((equal (alist-get 'name block) "SubagentHandback")
-                  (when-let* ((report (alist-get 'message
-                                                 (alist-get 'input block))))
-                    (list 'text (string-trim report))))
-                 (claude-reader-show-tools
-                  (list 'tool (claude-reader--tool-summary block)))))))
-           (and (listp content) content)))
-         ;; The end of a turn.
-         ("system"
-          (when (equal (alist-get 'subtype entry) "turn_duration")
-            (list (list 'done (or (alist-get 'durationMs entry) 0)
-                        nil time)))))))))
+          (append
+           (seq-keep (lambda (block) (claude-reader--block-part block entry))
+                     (and (listp content) content))
+           (when (claude-reader--turn-end-p entry)
+             (list (list 'done nil nil time))))))))))
 
 (defun claude-reader--entry-model (entry)
   (when-let* (((equal (alist-get 'type entry) "assistant"))
@@ -685,9 +692,9 @@ ends a turn that the user stopped, which has no end of its own."
               (and (match-string 3 id) (concat "." (match-string 3 id))))
     id))
 
-(defun claude-reader--format-duration (ms)
-  "Return the duration MS milliseconds as in \"1h 2m\", \"1m 37s\" or \"45s\"."
-  (let ((s (round ms 1000)))
+(defun claude-reader--format-duration (s)
+  "Return the duration S seconds as in \"1h 2m\", \"1m 37s\" or \"45s\"."
+  (let ((s (round s)))
     (format-seconds (if (< s 3600) "%mm %z%ss" "%hh %mm") s)))
 
 ;;; Tables
@@ -1579,18 +1586,15 @@ messages again."
   (interactive "p")
   (claude-reader-next-prompt (- (or n 1))))
 
-(defun claude-reader--insert-end (kind ms time)
-  "Insert the line that ends a turn of KIND, done or interrupted.
-MS is a done turn's own duration in milliseconds, and TIME when it ended."
+(defun claude-reader--insert-end (kind time)
+  "Insert the line that ends, at TIME, a turn of KIND, done or interrupted."
   (let* ((beg (point))
          (end (if time (date-to-time time) (current-time)))
-         ;; From the prompt that started the work, or else the turn's own
-         ;; duration.
-         (ms (if (and claude-reader--working claude-reader--work-start)
-                 (* 1000 (float-time (time-subtract end claude-reader--work-start)))
-               ms))
-         (duration (and ms (claude-reader--format-duration ms)))
-         (label (cond ((eq kind 'done) duration)
+         ;; From the prompt that started the work.
+         (duration (and claude-reader--working claude-reader--work-start
+                        (claude-reader--format-duration
+                         (float-time (time-subtract end claude-reader--work-start)))))
+         (label (cond ((eq kind 'done) (or duration "done"))
                       (duration (concat "interrupted after " duration))
                       (t "interrupted"))))
     (insert (format "%s %s · %s\n" (if (eq kind 'done) "✓" "✗")
@@ -1604,8 +1608,8 @@ MS is a done turn's own duration in milliseconds, and TIME when it ended."
 (defun claude-reader--insert-part (kind text &optional images time role report)
   "Insert the part TEXT of KIND at the end of the buffer.
 IMAGES are a prompt's pasted images.  TIME is when a prompt was sent, an
-event came or a turn ended; a done turn's TEXT is its duration in
-milliseconds.  ROLE and REPORT are as `claude-reader--entry-parts' says.
+event came or a turn ended.  ROLE and REPORT are as
+`claude-reader--entry-parts' says.
 Return where the text of a prompt or reply starts, or nil for other kinds."
   (goto-char (point-max))
   (when (and (memq kind '(prompt event)) (not (memq role '(command result))))
@@ -1643,7 +1647,7 @@ Return where the text of a prompt or reply starts, or nil for other kinds."
                (claude-reader--insert-report beg report time)
              (claude-reader--end-plain-line beg))
            nil)
-          ((or 'done 'interrupted) (claude-reader--insert-end kind text time) nil)
+          ((or 'done 'interrupted) (claude-reader--insert-end kind time) nil)
           ('prompt (claude-reader--insert-prompt text images time))
           (_ (claude-reader--insert-markdown text)
              ;; On the first character only, so each reply has its own mark.
@@ -1673,8 +1677,9 @@ results of parallel tool calls do not: each follows its own call."
                     (let ((parent (alist-get 'parentUuid entry)))
                       (prog1 (and last (not (equal parent last))
                                   (equal (alist-get 'type entry) "user")
-                                  (not (claude-reader--tool-result-p
-                                        (alist-get 'content (alist-get 'message entry))))
+                                  (not (claude-reader--has-block-p
+                                        (alist-get 'content (alist-get 'message entry))
+                                        "tool_result"))
                                   (or parent 'root))
                         (setq last uuid)))))
                 entries)

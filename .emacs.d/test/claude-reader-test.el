@@ -73,10 +73,12 @@
    `(message . ((content . [((type . "tool_use") (name . "Bash")
                              (input . ((description . ,description))))])))))
 
-(defun claude-reader-test--done (uuid parent time ms)
-  "Return the end, at TIME, of a turn that took MS milliseconds."
-  (claude-reader-test--entry "system" uuid parent time
-                             '(subtype . "turn_duration") `(durationMs . ,ms)))
+(defun claude-reader-test--done (uuid parent time &optional block)
+  "Return Claude's message that ends a turn at TIME, with BLOCK or an empty text."
+  (claude-reader-test--entry
+   "assistant" uuid parent time
+   `(message . ((stop_reason . "end_turn")
+                (content . [,(or block '((type . "text") (text . "")))])))))
 
 ;;; Helpers
 
@@ -398,7 +400,7 @@
   "One empty line shows above a prompt's rule, which ends the block above."
   (dolist (last (cl-list*
                  (claude-reader-test--tool "a1" "u1" "tool")
-                 (claude-reader-test--done "a1" "u1" "10:00:10" 10000)
+                 (claude-reader-test--done "a1" "u1" "10:00:10")
                  (mapcar (lambda (text) (claude-reader-test--reply "a1" "u1" text))
                          '("text" "- item" "> quote" "```\ncode\n```"
                            "| a |\n|-|\n| b |" "<div>a</div>"
@@ -501,7 +503,7 @@
       ((claude-reader-test--prompt "u1" nil "Question")
        (claude-reader-test--reply "a1" "u1" "Working on it.")
        (claude-reader-test--reply "a2" "a1" "It is **done**. More text.")
-       (claude-reader-test--done "d1" "a2" "10:00:30" 30000))
+       (claude-reader-test--done "d1" "a2" "10:00:30"))
     (let ((labels (mapcar #'car (claude-reader--imenu-index))))
       (should (length= labels 2))
       (should (string-suffix-p " Question" (nth 0 labels)))
@@ -958,13 +960,12 @@ META is what its .meta.json has, and ENTRIES its messages."
         (delete-directory worktree t)))))
 
 (ert-deftest claude-reader-test-waited-agent-starts-no-work ()
-  "The duration of a turn whose start is hidden stays the recorded one."
+  "A turn whose start is hidden is not timed from a report in it."
   (claude-reader-test--with-reader
       ((claude-reader-test--command "u1" nil "/theme" "10:00:00")
        (claude-reader-test--agent-result "r1" "u1" "x1" "reply")
-       (claude-reader-test--done "d1" "r1" "10:10:00" 60000))
-    (should (string-search "· 1m" (claude-reader-test--text)))
-    (should-not (string-search "· 10m" (claude-reader-test--text)))))
+       (claude-reader-test--done "d1" "r1" "10:10:00"))
+    (should (equal (claude-reader-test--ends) '("done")))))
 
 (ert-deftest claude-reader-test-queued-report-without-origin ()
   "A queued report shows by its commandMode alone."
@@ -1054,13 +1055,13 @@ META is what its .meta.json has, and ENTRIES its messages."
                            (claude-reader-test--visible)))))
 
 (ert-deftest claude-reader-test-handed-back-report-starts-no-work ()
-  "A report that comes during work leaves the recorded duration of its turn."
+  "A turn whose start is hidden is not timed from a report handed back in it."
   (claude-reader-test--with-reader
       ((claude-reader-test--command "u1" nil "/theme" "10:00:00")
        (claude-reader-test--queued
         "u2" "u1" "wrapped" "10:09:00" nil (claude-reader-test--handback "r"))
-       (claude-reader-test--done "d1" "u2" "10:10:00" 120000))
-    (should (string-search "· 2m" (claude-reader-test--text)))))
+       (claude-reader-test--done "d1" "u2" "10:10:00"))
+    (should (equal (claude-reader-test--ends) '("done")))))
 
 (ert-deftest claude-reader-test-agent-conversation-ends-with-report ()
   "A subagent's conversation shows the report that it handed back."
@@ -1160,10 +1161,10 @@ META is what its .meta.json has, and ENTRIES its messages."
   (let ((entries (list (claude-reader-test--prompt "u1" nil "first" "10:00:00")
                        (claude-reader-test--tool "a1" "u1" "one")
                        (claude-reader-test--tool "a2" "a1" "two")
-                       (claude-reader-test--done "d1" "a2" "10:00:10" 10000)
+                       (claude-reader-test--done "d1" "a2" "10:00:10")
                        (claude-reader-test--event "u2" "d1" "event" "10:01:00")
                        (claude-reader-test--reply "a3" "u2" "| a |\n|-|\n| long |")
-                       (claude-reader-test--done "d2" "a3" "10:02:00" 60000)
+                       (claude-reader-test--done "d2" "a3" "10:02:00")
                        (claude-reader-test--prompt "u3" "d1" "branch" "10:03:00")))
         (whole nil))
     (claude-reader-test--with-reader ((string-join entries))
@@ -1179,7 +1180,7 @@ META is what its .meta.json has, and ENTRIES its messages."
   (claude-reader-test--with-reader
       ((claude-reader-test--command "u1" nil "/theme" "10:00:00")
        (claude-reader-test--prompt "u2" "u1" "hello" "11:00:00")
-       (claude-reader-test--done "d1" "u2" "11:00:30" 1000))
+       (claude-reader-test--done "d1" "u2" "11:00:30"))
     (should (equal (claude-reader-test--ends) '("30s")))))
 
 (ert-deftest claude-reader-test-time-of-queued-message ()
@@ -1187,24 +1188,35 @@ META is what its .meta.json has, and ENTRIES its messages."
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil "work" "10:00:00")
        (claude-reader-test--queued "q1" "u1" "more" "10:04:00")
-       (claude-reader-test--done "d1" "q1" "10:05:00" 1000))
+       (claude-reader-test--done "d1" "q1" "10:05:00"))
     (should (equal (claude-reader-test--ends) '("5m 0s")))))
 
 (ert-deftest claude-reader-test-time-goes-on-with-event ()
   "A turn that an event starts goes on with the work, whose first end is removed."
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil "work" "10:00:00")
-       (claude-reader-test--done "d1" "u1" "10:01:00" 60000)
+       (claude-reader-test--done "d1" "u1" "10:01:00")
        (claude-reader-test--event "u2" "d1" "report" "10:09:00")
-       (claude-reader-test--done "d2" "u2" "10:10:00" 60000))
+       (claude-reader-test--done "d2" "u2" "10:10:00"))
     (should (equal (claude-reader-test--ends) '("10m 0s")))))
+
+(ert-deftest claude-reader-test-one-end-after-thinking ()
+  "The thinking of a turn's last message, an entry of its own, adds no end."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "work" "10:00:00")
+       (claude-reader-test--done "a1" "u1" "10:00:04"
+                                 '((type . "thinking") (thinking . "")))
+       (claude-reader-test--done "a2" "a1" "10:00:05"
+                                 '((type . "text") (text . "reply"))))
+    (should (equal (claude-reader-test--ends) '("5s")))
+    (should (string-match-p "reply\n\n✓ .* · 5s" (claude-reader-test--text)))))
 
 (ert-deftest claude-reader-test-interrupt-ends-work ()
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil "work" "10:00:00")
        (claude-reader-test--prompt "u2" "u1" "[Request interrupted by user]" "10:00:20")
        (claude-reader-test--prompt "u3" "u2" "again" "10:30:00")
-       (claude-reader-test--done "d1" "u3" "10:30:05" 5000))
+       (claude-reader-test--done "d1" "u3" "10:30:05"))
     (should (equal (claude-reader-test--ends) '("interrupted after 20s" "5s")))))
 
 ;;; Models
@@ -1223,10 +1235,10 @@ META is what its .meta.json has, and ENTRIES its messages."
        (claude-reader-test--reply "a1" "u1" "first" "claude-opus-5-6" "high")
        (claude-reader-test--reply "a2" "a1" "last" "claude-opus-5-6" "low")
        (claude-reader-test--reply "a3" "a2" "API Error" "<synthetic>")
-       (claude-reader-test--done "d1" "a3" "10:00:05" 5000)
+       (claude-reader-test--done "d1" "a3" "10:00:05")
        (claude-reader-test--prompt "u2" "d1" "two" "10:01:00")
        (claude-reader-test--reply "a4" "u2" "no effort" "claude-haiku-4-5")
-       (claude-reader-test--done "d2" "a4" "10:01:06" 6000)
+       (claude-reader-test--done "d2" "a4" "10:01:06")
        (claude-reader-test--prompt "u3" "d2" "three" "10:02:00")
        (claude-reader-test--prompt "u4" "u3" "[Request interrupted by user]"
                                    "10:02:07"))
