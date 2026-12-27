@@ -125,6 +125,7 @@ weekly_budget() {
 )
 
 now=$(date +%s)
+budget=$(weekly_budget "$rl7_reset")
 
 # "Claude Opus 4.7 (1M context)" -> "Opus 4.7 (1M)"
 model="${model#Claude }"
@@ -132,19 +133,30 @@ model="${model/ context/}"
 
 model_effort="${model}${effort:+${model:+ }$effort}"
 
-# ===== Save the model and effort for claude-reader.el =====
+# ===== Save the model, effort and usage for claude-reader.el =====
 # No other file has a change made in the model picker until the next reply.
+
+# save <file> <line>: write only a changed line
+save() {
+    local saved=""
+    [ -e "$1" ] && IFS= read -r saved < "$1"
+    [ "$saved" = "$2" ] || printf '%s\n' "$2" > "$1"
+}
+
+# rounded percentage, or "-" if unknown
+pct() { [ -n "$1" ] && printf '%.0f' "$1" || printf -- '-'; }
+
 if [ -n "$session_id" ] && [ -n "$model" ]; then
     reader_dir="$HOME/.cache/claude-reader"
     reader_file="$reader_dir/$session_id"
-    saved=""
-    if [ -e "$reader_file" ]; then
-        IFS= read -r saved < "$reader_file"
-    else
+    if [ ! -e "$reader_file" ]; then
         mkdir -p "$reader_dir"
         find "$reader_dir" -type f -mtime +30 -delete
     fi
-    [ "$saved" = "$model_effort" ] || printf '%s\n' "$model_effort" > "$reader_file"
+    save "$reader_file" "$model_effort"
+    # CONTEXT 5H 5H-RESET 7D 7D-RESET 7D-BUDGET
+    save "$reader_file.usage" \
+         "$(pct "$used") $(pct "$rl5") ${rl5_reset:--} $(pct "$rl7") ${rl7_reset:--} ${budget:--}"
 fi
 
 # ===== Assemble =====
@@ -178,7 +190,7 @@ fi
 
 # Rate limits — 5h window + 7d window, grouped as one unit
 rlblock=$(render_rl "$rl5" "$rl5_reset" fmt_hours)
-rl7_text=$(render_rl "$rl7" "$rl7_reset" fmt_days_hours "$(weekly_budget "$rl7_reset")")
+rl7_text=$(render_rl "$rl7" "$rl7_reset" fmt_days_hours "$budget")
 [ -n "$rl7_text" ] && rlblock+="${rlblock:+ }$rl7_text"
 [ -n "$rlblock" ] && add "$rlblock"
 

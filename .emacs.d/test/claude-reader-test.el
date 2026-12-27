@@ -1215,31 +1215,87 @@ META is what its .meta.json has, and ENTRIES its messages."
     (should-not (claude-reader-test--shown-p "bad"))
     (should (claude-reader-test--shown-p "good"))))
 
-(ert-deftest claude-reader-test-current-model ()
+(ert-deftest claude-reader-test-status-line ()
   (let* ((claude-reader--model-directory (make-temp-file "claude-reader-test" t))
-         (saved (expand-file-name "id" claude-reader--model-directory)))
+         (model (expand-file-name "id" claude-reader--model-directory))
+         (usage (expand-file-name "id.usage" claude-reader--model-directory))
+         (now (floor (float-time))))
     (unwind-protect
         (claude-reader-test--with-reader
             ((claude-reader-test--prompt "u1" nil "hello"))
           (setq claude-reader--session-id "id")
           (claude-reader--update)
           (should (equal (claude-reader--header-line) " 1/1"))
-          (write-region "Opus 5.6 high\n" nil saved nil 'silent)
+          (write-region "Opus 5.6 high\n" nil model nil 'silent)
+          (write-region (format "85 30 %d 55 %d 60\n"
+                                (+ now 16230) (+ now 277230))
+                        nil usage nil 'silent)
           (claude-reader--update)
-          (should (string-suffix-p "Opus 5.6 high" (claude-reader--header-line)))
-          (write-region "Haiku 4.5\n" nil saved nil 'silent)
+          (should (equal claude-reader--mode-line-info
+                         "  Opus 5.6 high  85%"))
+          (should (string-suffix-p "30%% (4.5h)  55%%/60%% (3d5h)"
+                                   (claude-reader--header-line)))
+          ;; With images, the context usage also has a bar.
+          (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                    ((symbol-function 'image-type-available-p)
+                     (lambda (&rest _) t)))
+            (claude-reader--update))
+          (should (text-property-not-all
+                   0 (length claude-reader--mode-line-info) 'display nil
+                   claude-reader--mode-line-info))
+          ;; A limit that was reset since it was saved is out of date.
+          (write-region (format "- 30 %d - - -\n" (- now 1))
+                        nil usage nil 'silent)
           (claude-reader--update)
-          (should (string-suffix-p "Haiku 4.5" (claude-reader--header-line))))
+          (should (equal claude-reader--mode-line-info "  Opus 5.6 high"))
+          (should (equal (claude-reader--header-line) " 1/1")))
       (delete-directory claude-reader--model-directory t))))
+
+(ert-deftest claude-reader-test-context-levels ()
+  (pcase-dolist (`(,context ,face) '((49 nil)
+                                     (50 claude-reader-usage-high)
+                                     (80 claude-reader-usage-very-high)))
+    (let ((info (claude-reader--format-mode-line nil context)))
+      (should (eq (get-text-property (string-search "%" info) 'face info)
+                  face)))))
+
+(ert-deftest claude-reader-test-limit-levels ()
+  "The 7d limit's level is that of the used share of today's 20%."
+  (pcase-dolist (`(,saved ,face)
+                 '(("- 49 - - - -" nil)
+                   ("- 50 - - - -" claude-reader-usage-high)
+                   ("- 80 - - - -" claude-reader-usage-very-high)
+                   ("- - - 69 - 80" nil)
+                   ("- - - 70 - 80" claude-reader-usage-high)
+                   ("- - - 76 - 80" claude-reader-usage-very-high)))
+    (should (eq (get-text-property 0 'face (cdr (claude-reader--parse-usage saved)))
+                face))))
+
+(ert-deftest claude-reader-test-header-line-percent ()
+  "A highlighted limit's % is highlighted with the rest of it."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "hello"))
+    (setq claude-reader--limits
+          (propertize "85%" 'face 'claude-reader-usage-high))
+    (let* ((line (claude-reader--header-line))
+           (sign (string-search "%" line)))
+      (dolist (i (list sign (1+ sign)))
+        (should (memq 'claude-reader-usage-high
+                      (ensure-list (get-text-property i 'face line))))))))
 
 (ert-deftest claude-reader-test-header-line-fits ()
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil (make-string 300 ?あ)))
-    (setq claude-reader--current-model "Opus 5.6 high")
+    (setq claude-reader--limits "30% (4.5h)  55%/60% (3d5h)")
+    (set-window-margins nil 10 10)
     (set-window-start nil (1- (point-max)))
-    (let ((line (claude-reader--header-line)))
+    (let* ((line (claude-reader--header-line))
+           ;; %% shows as one %.
+           (width (string-width (string-replace "%%" "%" line))))
       (should (string-search "↑ あ" line))
-      (should (<= (string-width line) (window-width))))))
+      ;; The header line spans the margins too.
+      (should (> width (+ (window-width) 10)))
+      (should (<= width (+ (window-width) 20))))))
 
 (ert-deftest claude-reader-test-btw ()
   "A side question starts a named fork of the shown session, in a reader.

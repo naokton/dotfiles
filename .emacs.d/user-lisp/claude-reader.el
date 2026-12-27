@@ -28,7 +28,9 @@
 ;; notification of that subagent only points to the message.
 ;;
 ;; .claude/statusline-command.sh of the dotfiles repository saves the current
-;; model and effort, for the header line, in ~/.cache/claude-reader/SESSION-ID.
+;; model and effort, for the mode line, in ~/.cache/claude-reader/SESSION-ID,
+;; and the context and rate limit usage in SESSION-ID.usage: the context for
+;; the mode line, and the rate limits for the header line.
 ;;
 ;; Its tests are in .emacs.d/test/claude-reader-test.el of the dotfiles
 ;; repository, which says how to run them.
@@ -39,6 +41,7 @@
 (require 'markdown-ts-mode)
 (require 'seq)
 (require 'subr-x)
+(require 'svg)
 (require 'text-property-search)
 
 (declare-function ghostel "ghostel")
@@ -98,6 +101,12 @@ its outcome."
 (defface claude-reader-prompt '((t :inherit (bold font-lock-keyword-face)))
   "Face for the user's prompts.")
 
+(defface claude-reader-usage-high '((t :inherit (bold warning)))
+  "Face for a context or rate limit usage of 50% or more.")
+
+(defface claude-reader-usage-very-high '((t :inherit bold :foreground "#c76000"))
+  "Face for a context or rate limit usage of 80% or more.")
+
 (defface claude-reader-tool '((t :inherit shadow :height 0.9))
   "Face for tool call summaries.")
 
@@ -120,7 +129,7 @@ turn's duration in the table of contents.")
   "Columns that count as one line of a prompt, whatever the window's width.")
 
 (defvar claude-reader--model-directory "~/.cache/claude-reader/"
-  "Where the status line command saves the current model of each session.")
+  "Where the status line command saves the model and usage of each session.")
 
 (defvar claude-reader--timer nil)
 
@@ -149,8 +158,14 @@ HH:MM it was sent.")
 A prompt's is its time, and a report's (AGENT-ID . TIME).")
 (defvar-local claude-reader--width nil
   "The width in columns that tables are fitted in, or nil before one is known.")
-(defvar-local claude-reader--current-model nil
-  "The session's current model and effort, as \"Opus 5.6 high\", or nil.")
+(defvar-local claude-reader--mode-line-info nil
+  "The session's model, effort and context usage, for the mode line, or nil.")
+;; The mode line keeps the text properties only of a risky variable.
+(put 'claude-reader--mode-line-info 'risky-local-variable t)
+;; It is nil, so shows nothing, outside a reader.
+(add-to-list 'mode-line-misc-info 'claude-reader--mode-line-info t)
+(defvar-local claude-reader--limits nil
+  "The session's rate limit usage, for the header line, or nil.")
 (defvar-local claude-reader--turn-model nil
   "The model and effort of the last reply in this turn, or nil before one.")
 (defvar-local claude-reader--last-uuid nil
@@ -295,16 +310,92 @@ relative file names in its messages are relative to."
           (parent (claude-reader--agent-directory parent))
           (t (or claude-reader--session-directory default-directory)))))
 
-(defun claude-reader--update-current-model ()
-  (let ((model (when-let* ((id claude-reader--session-id))
-                 (ignore-errors
-                   (with-temp-buffer
-                     (insert-file-contents
-                      (expand-file-name id claude-reader--model-directory))
-                     (string-trim (buffer-string)))))))
-    (unless (equal model claude-reader--current-model)
-      (setq claude-reader--current-model model)
-      (force-mode-line-update))))
+(defun claude-reader--read-saved (name)
+  "Return the text that the status line command saved as NAME, or nil."
+  (ignore-errors
+    (with-temp-buffer
+      (insert-file-contents
+       (expand-file-name name claude-reader--model-directory))
+      (string-trim (buffer-string)))))
+
+(defun claude-reader--bar (percent face)
+  "Return a space that shows as a bar filled to PERCENT, in FACE's color.
+FACE nil means `shadow'."
+  (let* ((width (* 5 (frame-char-width)))
+         (height (round (frame-char-height) 1.6))
+         (color (or (face-foreground (or face 'shadow) nil t) "gray"))
+         (svg (svg-create width height)))
+    (svg-rectangle svg 0 0 (/ (* width (min percent 100)) 100) height
+                   :fill color)
+    (svg-rectangle svg 0.5 0.5 (1- width) (1- height)
+                   :fill "none" :stroke color)
+    (propertize " " 'display (svg-image svg :ascent 'center :scale 1))))
+
+(defun claude-reader--usage-face (percent)
+  "Return the face for a usage of PERCENT, or nil for a low one.
+The levels are those of `ramp' in the status line command."
+  (cond ((>= percent 80) 'claude-reader-usage-very-high)
+        ((>= percent 50) 'claude-reader-usage-high)))
+
+(defun claude-reader--format-mode-line (model context)
+  "Return the mode line's text of MODEL and the CONTEXT usage in percent.
+Either can be nil.  The usage has a bar where Emacs can show SVG images."
+  (concat
+   (when model (concat "  " model))
+   (when context
+     (let ((face (claude-reader--usage-face context)))
+       (concat "  "
+               (when (and (display-graphic-p) (image-type-available-p 'svg))
+                 (concat (claude-reader--bar context face) " "))
+               (propertize (format "%d%%" context) 'face face))))))
+
+(defun claude-reader--format-limit (percent reset budget format-left)
+  "Return the header line's text of a rate limit used to PERCENT, or nil.
+RESET, BUDGET and PERCENT can be nil.  FORMAT-LEFT formats the seconds
+until RESET.  A limit whose RESET has passed is left out, as out of date."
+  (let ((left (and reset (- reset (floor (float-time))))))
+    (when (and percent (> (or left 1) 0))
+      (propertize
+       (concat (format "%d%%" percent)
+               (when budget (format "/%d%%" budget))
+               (when left (format " (%s)" (funcall format-left left))))
+       ;; With a budget, how much of today's 20% is used.
+       'face (claude-reader--usage-face
+              (if budget (* 5 (+ percent (- budget) 20)) percent))))))
+
+(defun claude-reader--parse-usage (saved)
+  "Return (CONTEXT . LIMITS) of the usage SAVED by the status line command.
+SAVED is \"CONTEXT 5H 5H-RESET 7D 7D-RESET 7D-BUDGET\", with - for unknown.
+CONTEXT is a percentage or nil, and LIMITS the header line's text of the
+rate limits."
+  (pcase-let ((`(,context ,five ,five-reset ,week ,week-reset ,budget)
+               (mapcar (lambda (field)
+                         (and (not (equal field "-")) (string-to-number field)))
+                       (split-string saved))))
+    (cons context
+          (string-join
+           (delq nil
+                 (list (claude-reader--format-limit
+                        five five-reset nil
+                        (lambda (left) (format "%.1fh" (/ (/ left 360) 10.0))))
+                       (claude-reader--format-limit
+                        week week-reset budget
+                        (lambda (left) (format-seconds "%dd%hh" left)))))
+           "  "))))
+
+(defun claude-reader--update-status-line ()
+  "Take the model and the usage that the status line command saved."
+  (when-let* ((id claude-reader--session-id))
+    (pcase-let* ((`(,context . ,limits)
+                  (claude-reader--parse-usage
+                   (or (claude-reader--read-saved (concat id ".usage")) "")))
+                 (info (claude-reader--format-mode-line
+                        (claude-reader--read-saved id) context)))
+      (unless (and (equal-including-properties info claude-reader--mode-line-info)
+                   (equal-including-properties limits claude-reader--limits))
+        (setq claude-reader--mode-line-info info
+              claude-reader--limits limits)
+        (force-mode-line-update)))))
 
 ;;; Transcript parsing
 
@@ -1328,23 +1419,31 @@ and marked with an arrow, so it does not pass for the prompt itself."
                                 claude-reader--prompts))
          (count (format " %s/%d" (if above (length above) "-")
                         (length claude-reader--prompts)))
-         (model claude-reader--current-model)
-         ;; The header line starts at the left margin.
-         (room (- (+ (window-width) (or (car (window-margins)) 0))
-                  (string-width count) (string-width (or model "")) 2))
+         (limits (or claude-reader--limits ""))
+         ;; The header line spans the margins too.
+         (room (- (+ (window-width) (or (car (window-margins)) 0)
+                     (or (cdr (window-margins)) 0))
+                  (string-width count) (string-width limits) 2))
          (dim (lambda (text)
                 ;; %-escaped: the header line reads % as a mode line construct.
-                (propertize (string-replace "%" "%%" text) 'face 'shadow))))
+                (let ((text (replace-regexp-in-string
+                             ;; Each % keeps its face on both.
+                             "%" (lambda (sign) (concat sign sign)) text t t)))
+                  (add-face-text-property 0 (length text) 'shadow t text)
+                  text))))
     (concat
      count
      (when (and above (< (caar above) top))
        (funcall dim (truncate-string-to-width
                      (concat "  ↑ " (nth 1 (car above))) (max 0 room)
                      nil nil "…")))
-     (when model
+     (unless (string-empty-p limits)
        (concat (propertize " " 'display
-                           `(space :align-to (- right ,(string-width model))))
-               (funcall dim model))))))
+                           ;; A column is left after them, as before the count.
+                           `(space :align-to
+                                   (- (+ right right-fringe right-margin)
+                                      ,(1+ (string-width limits)))))
+               (funcall dim limits))))))
 
 (defun claude-reader--last-mark (prop beg end)
   "Return the last match of non-nil PROP that starts between BEG and END."
@@ -1605,7 +1704,7 @@ without the branches left, and keep the windows where they are."
   (when-let* ((transcript (claude-reader--current-transcript))
               ((not (equal transcript claude-reader--transcript))))
     (claude-reader--reset transcript))
-  (claude-reader--update-current-model)
+  (claude-reader--update-status-line)
   (when-let* ((transcript claude-reader--transcript)
               (size (file-attribute-size (file-attributes transcript))))
     ;; A file shorter than what was read was rewritten: read it again.
