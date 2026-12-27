@@ -995,11 +995,20 @@ ref: URL `https://github.com/emacs-lsp/lsp-ui/issues/681'"
   (advice-add 'projectile-next-project-buffer :around #'my/projectile-file-buffers-only)
   (advice-add 'projectile-previous-project-buffer :around #'my/projectile-file-buffers-only))
 
+(defun my/wrap-japanese ()
+  "Wrap Japanese text between characters, not only at spaces."
+  ;; kinsoku keeps characters such as 。 off the start of a line.
+  (require 'kinsoku)
+  (setq-local word-wrap-by-category t))
+
 (leaf agent-shell
   :ensure t
   :custom
   (agent-shell-session-restore-verbosity . 'full)
-  (agent-shell-show-welcome-message . nil))
+  (agent-shell-show-welcome-message . nil)
+  :hook
+  ((agent-shell-mode-hook agent-shell-viewport-view-mode-hook
+    agent-shell-viewport-edit-mode-hook) . my/wrap-japanese))
 
 (leaf which-key
   :ensure t
@@ -1359,10 +1368,7 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
     ;; the pipes of a table row for a prefix.
     (setq-local adaptive-fill-regexp "[ \t>]*")
     (visual-line-mode 1)
-    ;; Wrap Japanese text between characters, not only at spaces.
-    ;; kinsoku keeps characters such as 。 off the start of a line.
-    (require 'kinsoku)
-    (setq-local word-wrap-by-category t)
+    (my/wrap-japanese)
     (visual-wrap-prefix-mode 1))
   :hook
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-visual-wrap)
