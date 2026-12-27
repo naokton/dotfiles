@@ -154,7 +154,7 @@ TITLES is from `claude-reader-history--titles', if already at hand."
                  (puthash (alist-get 'uuid entry) t uuids))))))
 
 (defun claude-reader-history--message (entry)
-  "Return (KIND TEXT) for a message of the user or Claude in ENTRY, or nil."
+  "Return the part for a message of the user or Claude in ENTRY, or nil."
   ;; The tools' summaries are slow to make, and not searched.
   (let ((claude-reader-show-tools nil))
     (seq-find (lambda (part) (memq (car part) '(prompt text)))
@@ -180,12 +180,13 @@ TITLES is from `claude-reader-history--titles', if already at hand."
                      (save-excursion (search-forward "\"tool_use_id\":" (pos-eol) t)))
            (when-let* ((entry (ignore-errors (claude-reader--parse-entry)))
                        (message (claude-reader-history--message entry))
+                       (text (plist-get (cdr message) :text))
                        ((seq-every-p (lambda (word)
-                                       (string-match-p (regexp-quote word) (nth 1 message)))
+                                       (string-match-p (regexp-quote word) text))
                                      words))
                        (uuid (alist-get 'uuid entry))
                        ((claude-reader-history--shown-p uuid file)))
-             (push (cons file (cons uuid message)) found))))))
+             (push (list file uuid (car message) text) found))))))
     ;; Ripgrep reads the files in parallel.
     (sort (nreverse found)
           :key (lambda (match) (seq-position files (car match))))))

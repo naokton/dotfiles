@@ -40,6 +40,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'kinsoku)
 (require 'markdown-ts-mode)
 (require 'seq)
@@ -462,17 +463,15 @@ A partly written last line is left for the next read."
                  content)))
 
 (defun claude-reader--prompt (content time human &optional role)
-  "Return (prompt TEXT IMAGES TIME ROLE) for what the user sent in CONTENT.
-IMAGES are the base64 data of the pasted images, and TIME the ISO 8601
-time it was sent.  A slash command, recorded in <command-name> and
-<command-args> tags, becomes its command line, and a shell command typed
-after `!', recorded in <bash-input>, becomes `! COMMAND'.  Unless given,
-ROLE is command for a slash command that Claude Code runs itself, as
-/theme, which starts no turn; unlike a skill's, its message is not marked
-as HUMAN.  Return nil if the user sent nothing: tool results,
-<system-reminder> blocks the harness attaches and, unless HUMAN says the
-user typed the message, harness messages such as <local-command-stdout>
-are not the user's."
+  "Return the prompt part for what the user sent in CONTENT at TIME.
+A slash command, recorded in <command-name> and <command-args> tags,
+becomes its command line, and a shell command typed after `!', recorded
+in <bash-input>, becomes `! COMMAND'.  Unless given, ROLE is command for a
+slash command that Claude Code runs itself, as /theme, which starts no
+turn; unlike a skill's, its message is not marked as HUMAN.  Return nil if
+the user sent nothing: tool results, <system-reminder> blocks the harness
+attaches and, unless HUMAN says the user typed the message, harness
+messages such as <local-command-stdout> are not the user's."
   (unless (claude-reader--has-block-p content "tool_result")
     (let* ((blocks (if (stringp content)
                        (list `((type . "text") (text . ,content)))
@@ -505,7 +504,7 @@ are not the user's."
         (setq text (format "`! %s`" (string-trim (match-string 1 text)))))
       (unless (or (and (not human) (string-prefix-p "<" text))
                   (and (string-empty-p text) (null images)))
-        (list 'prompt text images time role)))))
+        (list 'prompt :text text :images images :time time :role role)))))
 
 (defun claude-reader--unescape (text)
   "Undo the escapes that Claude Code writes in the tags of TEXT."
@@ -537,11 +536,13 @@ are not the user's."
 The message came at TIME, and ROLE is as `claude-reader--entry-parts' says."
   (when-let* (((alist-get 'handback origin))
               (id (alist-get 'from origin)))
-    (list 'event (claude-reader--finished id (alist-get 'name origin))
-          nil time role
+    (list 'event
+          :text (claude-reader--finished id (alist-get 'name origin))
+          :time time
+          :role role
           ;; Without the report, the conversation can still be opened.
-          (cons id (string-trim (or (claude-reader--handback-report origin)
-                                    ""))))))
+          :report (cons id (string-trim
+                            (or (claude-reader--handback-report origin) ""))))))
 
 (defun claude-reader--notification (text time)
   "Return the event part for a task notification TEXT that came at TIME.
@@ -555,14 +556,15 @@ Return nil for one whose report came as a message."
          (id (funcall field "task-id"))
          (reply (string-trim (or (funcall field "result") ""))))
     (unless (claude-reader--handed-back-p reply)
-      (list 'event (or (funcall field "summary") "Background task update")
-            nil time nil
+      (list 'event
+            :text (or (funcall field "summary") "Background task update")
+            :time time
             ;; A subagent that failed may have no reply, and a background
             ;; command has an id too.
-            (when (and id (or (not (string-empty-p reply))
-                              (file-exists-p
-                               (claude-reader--agent-file id ".jsonl"))))
-              (cons id reply))))))
+            :report (when (and id (or (not (string-empty-p reply))
+                                      (file-exists-p
+                                       (claude-reader--agent-file id ".jsonl"))))
+                      (cons id reply))))))
 
 (defun claude-reader--agent-result (result time)
   "Return the event part for RESULT, a toolUseResult, if it is a subagent's."
@@ -573,8 +575,11 @@ Return nil for one whose report came as a message."
                       (mapconcat (lambda (b) (or (alist-get 'text b) ""))
                                  (alist-get 'content result) "\n")))
               ((not (claude-reader--handed-back-p reply))))
-    (list 'event (claude-reader--finished id (alist-get 'agentType result))
-          nil time 'result (cons id reply))))
+    (list 'event
+          :text (claude-reader--finished id (alist-get 'agentType result))
+          :time time
+          :role 'result
+          :report (cons id reply))))
 
 (defun claude-reader--block-part (block entry)
   "Return the part to show for BLOCK of Claude's message ENTRY, or nil."
@@ -586,15 +591,15 @@ Return nil for one whose report came as a message."
      (let ((text (string-trim (or (alist-get 'text block)
                                   (alist-get 'thinking block)
                                   ""))))
-       (unless (string-empty-p text) (list 'text text))))
+       (unless (string-empty-p text) (list 'text :text text))))
     ("tool_use"
      (cond
       ;; A subagent's report, which its conversation ends with.
       ((equal (alist-get 'name block) "SubagentHandback")
        (when-let* ((report (alist-get 'message (alist-get 'input block))))
-         (list 'text (string-trim report))))
+         (list 'text :text (string-trim report))))
       (claude-reader-show-tools
-       (list 'tool (claude-reader--tool-summary block)))))))
+       (list 'tool :text (claude-reader--tool-summary block)))))))
 
 (defun claude-reader--turn-end-p (entry)
   "Return non-nil if ENTRY, Claude's message, ends a turn.
@@ -606,15 +611,19 @@ Claude Code records the end itself, as turn_duration, only in its TUI."
          (claude-reader--has-block-p (alist-get 'content message) "text"))))
 
 (defun claude-reader--entry-parts (entry)
-  "Return the parts of transcript ENTRY to show, as (KIND TEXT) lists.
-A prompt's list is (prompt TEXT IMAGES TIME ROLE): TIME is the ISO 8601
-time the user sent it, and ROLE is command as `claude-reader--prompt'
-says, queued for one sent while Claude was working, or nil.  An event's is
-\(event TEXT nil TIME ROLE REPORT): REPORT is (AGENT-ID . REPLY) or nil,
-and ROLE is result for a report that starts no turn: one that Claude
-waited for, or one handed back while it worked.  Any other event starts a
-turn, as a prompt does.  A turn's end is (done nil nil TIME), or
-\(interrupted nil nil TIME) if the user stopped it."
+  "Return the parts of transcript ENTRY to show, as (KIND . PLIST) lists.
+KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
+- prompt, what the user sent: :text, :images, the base64 data of the
+  pasted images, :time and :role.  ROLE is command as
+  `claude-reader--prompt' says, queued for one sent while Claude was
+  working, or nil.
+- text and tool, Claude's reply and the summary of a tool call: :text.
+- event, a subagent's report or a background task's notification: :text,
+  :time, :role and :report.  REPORT is (AGENT-ID . REPLY) or nil.  ROLE is
+  result for a report that starts no turn: one that Claude waited for, or
+  one handed back while it worked.  Any other event starts a turn, as a
+  prompt does.
+- done, a turn's end, and interrupted, one by the user: :time."
   (let* ((content (alist-get 'content (alist-get 'message entry)))
          (time (alist-get 'timestamp entry))
          (origin (alist-get 'origin entry))
@@ -624,9 +633,10 @@ turn, as a prompt does.  A turn's end is (done nil nil TIME), or
       ;; starts a turn as a prompt does.
       ("peer"
        (list (or (claude-reader--handback origin time nil)
-                 (list 'event (format "Report from the %s agent"
-                                      (or (alist-get 'name origin) ""))
-                       nil time))))
+                 (list 'event
+                       :text (format "Report from the %s agent"
+                                     (or (alist-get 'name origin) ""))
+                       :time time))))
       ("task-notification"
        (when-let* ((event (claude-reader--notification
                            (if (stringp content) content "") time)))
@@ -645,8 +655,9 @@ turn, as a prompt does.  A turn's end is (done nil nil TIME), or
                                      ;; Claude's prompt to the subagent.
                                      (and claude-reader--agent-id
                                           (null (alist-get 'parentUuid entry))))))))
-            (list (if (string-prefix-p "[Request interrupted by user" (nth 1 part))
-                      (list 'interrupted nil nil time)
+            (list (if (string-prefix-p "[Request interrupted by user"
+                                       (plist-get (cdr part) :text))
+                      (list 'interrupted :time time)
                     part))))
          ;; A message the user sent while Claude was working.
          ("attachment"
@@ -665,7 +676,7 @@ turn, as a prompt does.  A turn's end is (done nil nil TIME), or
                                 ;; Of these, show only subagents' reports.
                                 (let ((event (claude-reader--notification
                                               prompt time)))
-                                  (and (nth 5 event) event)))
+                                  (and (plist-get (cdr event) :report) event)))
                                (t (claude-reader--prompt
                                    prompt time human 'queued)))))
               (list part))))
@@ -674,7 +685,7 @@ turn, as a prompt does.  A turn's end is (done nil nil TIME), or
            (seq-keep (lambda (block) (claude-reader--block-part block entry))
                      (and (listp content) content))
            (when (claude-reader--turn-end-p entry)
-             (list (list 'done nil nil time))))))))))
+             (list (list 'done :time time))))))))))
 
 (defun claude-reader--entry-model (entry)
   (when-let* (((equal (alist-get 'type entry) "assistant"))
@@ -1633,11 +1644,9 @@ KIND and ROLE are the part's.  Going on removes the line of the last end."
           claude-reader--turn-model nil
           claude-reader--working t))))
 
-(defun claude-reader--insert-part (kind text &optional images time role report)
-  "Insert the part TEXT of KIND at the end of the buffer.
-IMAGES are a prompt's pasted images.  TIME is when a prompt was sent, an
-event came or a turn ended.  ROLE and REPORT are as
-`claude-reader--entry-parts' says.
+(cl-defun claude-reader--insert-part (kind &key text images time role report)
+  "Insert a part of KIND at the end of the buffer.
+The rest is as `claude-reader--entry-parts' says.
 Return where the text of a prompt or reply starts, or nil for other kinds."
   (claude-reader--start-work kind role time)
   (goto-char (point-max))
