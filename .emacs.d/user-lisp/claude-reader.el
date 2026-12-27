@@ -704,6 +704,11 @@ ends a turn that the user stopped, which has no end of its own."
 ;; several, with a row of dashes between rows.  The table keeps its cells
 ;; in a text property, to be wrapped again when the width changes.
 ;;
+;; A CJK font's lines are often taller than the others, which would make the
+;; rows uneven, so its characters are displayed smaller, as agent-shell does.
+;; The pipes, and the dashes below the header, are displayed as box-drawing
+;; characters, which join into lines when the rows are even.
+;;
 ;; The markdown grammar has no inline markup in cells, so the mode would
 ;; show the source of a link in one.
 
@@ -820,7 +825,8 @@ no-break space, displayed as padding too."
     (setq cells (list (propertize "\u00a0"
                                   'claude-reader-display '(space :align-to 3)))
           aligns nil))
-  (let ((wrapped (seq-mapn #'claude-reader--wrap-cell cells widths)))
+  (let ((wrapped (seq-mapn #'claude-reader--wrap-cell cells widths))
+        (pipe (propertize "|" 'claude-reader-display "│")))
     (mapconcat
      (lambda (n)
        (let ((column 2))
@@ -828,11 +834,12 @@ no-break space, displayed as padding too."
           (string-join
            (seq-map-indexed
             (lambda (width i)
-              (prog1 (concat "| " (claude-reader--pad (or (nth n (nth i wrapped)) "")
-                                                      width (nth i aligns) column))
+              (prog1 (concat pipe " "
+                             (claude-reader--pad (or (nth n (nth i wrapped)) "")
+                                                 width (nth i aligns) column))
                 (setq column (+ column width 3))))
             widths))
-          "|")))
+          pipe)))
      (number-sequence 0 (1- (apply #'max (mapcar #'length wrapped))))
      "\n")))
 
@@ -843,6 +850,39 @@ no-break space, displayed as padding too."
              (string-join (make-list (/ (1+ width) 2) "-") " "))
            widths)
    widths))
+
+(defun claude-reader--line-height (text)
+  "Return the height in pixels of a line of TEXT in a table."
+  (let ((remapping face-remapping-alist))
+    (with-temp-buffer
+      ;; `variable-pitch-mode' changes the font of CJK text in tables too.
+      (setq-local face-remapping-alist remapping)
+      (insert (propertize text 'face 'fixed-pitch))
+      ;; It leaves out what the window has scrolled of its top line.
+      (+ (cdr (buffer-text-pixel-size)) (window-vscroll nil t)))))
+
+(defun claude-reader--even-rows (table)
+  "Return TABLE with its CJK characters as tall as the others."
+  (let ((scale (/ (float (claude-reader--line-height "a"))
+                  (claude-reader--line-height "あ"))))
+    (if (>= scale 1)
+        table
+      (replace-regexp-in-string
+       "\\c|+" (lambda (text)
+                 (propertize text 'claude-reader-display `(height ,scale)))
+       table t t))))
+
+(defun claude-reader--header-rule (widths aligns)
+  "Return the dashes below a table's header, displayed as a line."
+  (let ((draw (lambda (text line)
+                (propertize text 'claude-reader-display line))))
+    (concat (funcall draw "|" "├")
+            (mapconcat (lambda (dashes)
+                         (funcall draw (concat " " dashes " ")
+                                  (make-string (+ 2 (length dashes)) ?─)))
+                       (seq-mapn #'markdown-ts--table-make-aligner widths aligns)
+                       (funcall draw "|" "┼"))
+            (funcall draw "|" "┤"))))
 
 (defun claude-reader--format-table (rows &optional width)
   "Return the table ROWS aligned, and wrapped to WIDTH if non-nil."
@@ -864,16 +904,16 @@ no-break space, displayed as padding too."
          (format-row (lambda (row) (claude-reader--format-row row widths aligns)))
          (body (mapcar format-row (cddr rows))))
     (propertize
-     (string-join
-      (append (list (funcall format-row (car rows))
-                    (funcall format-row (seq-mapn #'markdown-ts--table-make-aligner
-                                                  widths aligns)))
-              ;; Set the rows apart when one of them is wrapped.
-              (if (seq-some (lambda (row) (string-search "\n" row)) body)
-                  (let ((rule (claude-reader--table-rule widths)))
-                    (cdr (mapcan (lambda (row) (list rule row)) body)))
-                body))
-      "\n")
+     (claude-reader--even-rows
+      (string-join
+       (append (list (funcall format-row (car rows))
+                     (claude-reader--header-rule widths aligns))
+               ;; Set the rows apart when one of them is wrapped.
+               (if (seq-some (lambda (row) (string-search "\n" row)) body)
+                   (let ((rule (claude-reader--table-rule widths)))
+                     (cdr (mapcan (lambda (row) (list rule row)) body)))
+                 body))
+       "\n"))
      'claude-reader-table rows)))
 
 (defun claude-reader--block-end (block)
@@ -911,36 +951,39 @@ parts share one document, so it would run on through every later part."
   ;; Creating a parser takes most of the time, and few messages need one.
   (if (not (string-match-p "^[ \t]*[|<]\\|```\\|~~~" text))
       text
-    ;; Kept, with its parser: creating one looks the grammar up on disk.
-    (with-current-buffer (get-buffer-create " *claude-reader-markdown*" t)
-      (erase-buffer)
-      (insert text "\n")
-      ;; Read the nodes before the edits, which outdate them.
-      (let* ((last (treesit-parser-root-node (treesit-parser-create 'markdown)))
-             (tables (mapcar #'treesit-node-start
-                             (treesit-query-capture last claude-reader--table-query
-                                                    nil nil t))))
-        ;; A block left open runs to the end, so it is the last one; one in
-        ;; a list or quote ends with it.
-        (while (member (treesit-node-type last) '("document" "section"))
-          (setq last (treesit-node-child last -1 t)))
-        (when-let* ((end (and last (claude-reader--block-end last))))
-          (goto-char (point-max))
-          (insert end "\n"))
-        ;; From the last, so the positions of the others stay valid.
-        (dolist (start (nreverse tables))
-          (goto-char start)
-          (beginning-of-line)
-          (let ((beg (point)))
-            (while (looking-at-p "[ \t]*|")
-              (forward-line 1))
-            (let ((lines (split-string (buffer-substring beg (point)) "\n" t)))
-              (when (cdr lines)
-                (delete-region beg (point))
-                (insert (claude-reader--format-table
-                         (mapcar #'claude-reader--split-row lines) width)
-                        "\n"))))))
-      (buffer-substring (point-min) (1- (point-max))))))
+    (let ((reader (current-buffer)))
+      ;; Kept, with its parser: creating one looks the grammar up on disk.
+      (with-current-buffer (get-buffer-create " *claude-reader-markdown*" t)
+        (erase-buffer)
+        (insert text "\n")
+        ;; Read the nodes before the edits, which outdate them.
+        (let* ((last (treesit-parser-root-node (treesit-parser-create 'markdown)))
+               (tables (mapcar #'treesit-node-start
+                               (treesit-query-capture last claude-reader--table-query
+                                                      nil nil t))))
+          ;; A block left open runs to the end, so it is the last one; one in
+          ;; a list or quote ends with it.
+          (while (member (treesit-node-type last) '("document" "section"))
+            (setq last (treesit-node-child last -1 t)))
+          (when-let* ((end (and last (claude-reader--block-end last))))
+            (goto-char (point-max))
+            (insert end "\n"))
+          ;; From the last, so the positions of the others stay valid.
+          (dolist (start (nreverse tables))
+            (goto-char start)
+            (beginning-of-line)
+            (let ((beg (point)))
+              (while (looking-at-p "[ \t]*|")
+                (forward-line 1))
+              (let ((lines (split-string (buffer-substring beg (point)) "\n" t)))
+                (when (cdr lines)
+                  (delete-region beg (point))
+                  (insert (with-current-buffer reader
+                            ;; There, to measure in the reader's fonts.
+                            (claude-reader--format-table
+                             (mapcar #'claude-reader--split-row lines) width))
+                          "\n"))))))
+        (buffer-substring (point-min) (1- (point-max)))))))
 
 ;;; Links
 
