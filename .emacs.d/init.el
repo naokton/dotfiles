@@ -1009,7 +1009,23 @@ ref: URL `https://github.com/emacs-lsp/lsp-ui/issues/681'"
   :hook
   ((agent-shell-mode-hook agent-shell-viewport-view-mode-hook
     agent-shell-viewport-edit-mode-hook) . my/wrap-japanese)
+  ((agent-shell-mode-hook agent-shell-viewport-view-mode-hook)
+   . my/agent-shell-frame-images)
   :config
+  (defun my/agent-shell--match-image (limit)
+    "Match the next image in a message before LIMIT, for `font-lock-keywords'."
+    (when-let* ((beg (text-property-any (point) limit
+                                        'agent-shell-markdown-preview t)))
+      (goto-char (next-single-property-change
+                  beg 'agent-shell-markdown-preview nil limit))
+      (set-match-data (list beg (point)))
+      t))
+  (defun my/agent-shell-frame-images ()
+    "Draw a border around images, to tell them from the background."
+    ;; Not in the image itself: agent-shell makes a new one on each resize.
+    (font-lock-add-keywords
+     nil '((my/agent-shell--match-image
+            0 '(:box (:line-width 1 :color "gray60")) prepend))))
   (defun my/agent-shell-show-sent-image (args)
     "Show an image that the user sent, when replayed, not just \"[image]\".
 ARGS are those of `agent-shell-incoming-notification-functions'."
