@@ -996,7 +996,10 @@ ref: URL `https://github.com/emacs-lsp/lsp-ui/issues/681'"
   (advice-add 'projectile-previous-project-buffer :around #'my/projectile-file-buffers-only))
 
 (leaf agent-shell
-  :ensure t)
+  :ensure t
+  :custom
+  (agent-shell-session-restore-verbosity . 'full)
+  (agent-shell-show-welcome-message . nil))
 
 (leaf which-key
   :ensure t
