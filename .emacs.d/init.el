@@ -1008,7 +1008,22 @@ ref: URL `https://github.com/emacs-lsp/lsp-ui/issues/681'"
   (agent-shell-show-welcome-message . nil)
   :hook
   ((agent-shell-mode-hook agent-shell-viewport-view-mode-hook
-    agent-shell-viewport-edit-mode-hook) . my/wrap-japanese))
+    agent-shell-viewport-edit-mode-hook) . my/wrap-japanese)
+  :config
+  (defun my/agent-shell-show-sent-image (args)
+    "Show an image that the user sent, when replayed, not just \"[image]\".
+ARGS are those of `agent-shell-incoming-notification-functions'."
+    (let-alist (map-nested-elt args '(:acp-notification params update))
+      (when (and (equal .sessionUpdate "user_message_chunk")
+                 (equal .content.type "image"))
+        ;; agent-shell shows a chunk's text, whatever its type.
+        (nconc .content
+               `((text . ,(agent-shell-markdown-convert
+                           (agent-shell--content-block-to-markdown .content)))))))
+    ;; Let agent-shell handle it.
+    nil)
+  (add-hook 'agent-shell-incoming-notification-functions
+            #'my/agent-shell-show-sent-image))
 
 (leaf which-key
   :ensure t
