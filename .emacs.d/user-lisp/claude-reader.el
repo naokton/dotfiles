@@ -1208,7 +1208,9 @@ known yet when the first prompts are inserted."
 
 (defun claude-reader--insert-button (label action help &rest properties)
   (apply #'insert-button label
-         'action action
+         'action (lambda (button)
+                   (claude-reader--select-clicked-window)
+                   (funcall action button))
          'help-echo help
          'face 'claude-reader-fold
          'follow-link t
@@ -1220,7 +1222,7 @@ known yet when the first prompts are inserted."
   (claude-reader--insert-button
    "…"
    (lambda (button)
-     (claude-reader--press-fold
+     (claude-reader--toggle-fold
       (get-char-property (overlay-start button) 'claude-reader-fold)))
    "Fold or unfold this message"
    ;; TAB from a link would get stuck here.
@@ -1279,7 +1281,6 @@ KEY is what `claude-reader--unfolded' has for it."
     (insert " · ")
     (claude-reader--insert-button "Open conversation"
                                   (lambda (_button)
-                                    (claude-reader--select-clicked-window)
                                     (claude-reader--show-agent id))
                                   "Show all messages of this subagent")
     (claude-reader--end-plain-line part)
@@ -1320,10 +1321,6 @@ KEY is what `claude-reader--unfolded' has for it."
   ;; `push-button' does not select the window clicked.
   (when (mouse-event-p last-command-event)
     (select-window (posn-window (event-start last-command-event)))))
-
-(defun claude-reader--press-fold (fold)
-  (claude-reader--select-clicked-window)
-  (claude-reader--toggle-fold fold))
 
 (defun claude-reader-toggle-prompt ()
   "Fold or unfold the message at point, or else cycle the heading there."
