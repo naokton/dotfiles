@@ -465,12 +465,14 @@ A partly written last line is left for the next read."
   "Return (prompt TEXT IMAGES TIME ROLE) for what the user sent in CONTENT.
 IMAGES are the base64 data of the pasted images, and TIME the ISO 8601
 time it was sent.  A slash command, recorded in <command-name> and
-<command-args> tags, becomes its command line.  Unless given, ROLE is
-command for one that Claude Code runs itself, as /theme, which starts no
-turn; unlike a skill's, its message is not marked as HUMAN.  Return nil
-if the user sent nothing: tool results, <system-reminder> blocks the
-harness attaches and, unless HUMAN says the user typed the message,
-harness messages such as <local-command-stdout> are not the user's."
+<command-args> tags, becomes its command line, and a shell command typed
+after `!', recorded in <bash-input>, becomes `! COMMAND'.  Unless given,
+ROLE is command for a slash command that Claude Code runs itself, as
+/theme, which starts no turn; unlike a skill's, its message is not marked
+as HUMAN.  Return nil if the user sent nothing: tool results,
+<system-reminder> blocks the harness attaches and, unless HUMAN says the
+user typed the message, harness messages such as <local-command-stdout>
+are not the user's."
   (unless (claude-reader--has-block-p content "tool_result")
     (let* ((blocks (if (stringp content)
                        (list `((type . "text") (text . ,content)))
@@ -498,6 +500,9 @@ harness messages such as <local-command-stdout> are not the user's."
                                     "<command-args>\\(\\(?:.\\|\n\\)*?\\)</command-args>"
                                     text)
                                    (match-string 1 text)))))))
+      ;; As code, or the shell's * and _ would be Markdown.
+      (when (string-match "\\`<bash-input>\\(\\(?:.\\|\n\\)*\\)</bash-input>\\'" text)
+        (setq text (format "`! %s`" (string-trim (match-string 1 text)))))
       (unless (or (and (not human) (string-prefix-p "<" text))
                   (and (string-empty-p text) (null images)))
         (list 'prompt text images time role)))))

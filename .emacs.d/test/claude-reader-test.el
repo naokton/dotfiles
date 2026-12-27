@@ -1211,6 +1211,20 @@ META is what its .meta.json has, and ENTRIES its messages."
     (should (equal (claude-reader-test--ends) '("5s")))
     (should (string-match-p "reply\n\n✓ .* · 5s" (claude-reader-test--text)))))
 
+(ert-deftest claude-reader-test-shell-command ()
+  "A command typed after ! shows as a prompt, and starts the work."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--entry
+        "user" "u1" nil "10:00:00"
+        '(message . ((content . "<bash-input> ls *_a* *_b*</bash-input>"))))
+       (claude-reader-test--entry
+        "user" "u2" "u1" "10:00:01"
+        '(message . ((content . "<bash-stdout>x_a</bash-stdout><bash-stderr></bash-stderr>"))))
+       (claude-reader-test--done "a1" "u2" "10:00:05"))
+    (should (claude-reader-test--shown-p "`! ls *_a* *_b*`\n"))
+    (should-not (claude-reader-test--shown-p "bash-"))
+    (should (equal (claude-reader-test--ends) '("5s")))))
+
 (ert-deftest claude-reader-test-interrupt-ends-work ()
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil "work" "10:00:00")
