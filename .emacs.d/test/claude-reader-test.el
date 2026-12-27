@@ -1287,6 +1287,19 @@ META is what its .meta.json has, and ENTRIES its messages."
   (should (equal (claude-reader-test--reader-name "Fix the bug" "no-transcript-yet")
                  "*Claude reader: Fix the bug*")))
 
+(ert-deftest claude-reader-test-new-session-in-terminal ()
+  "A new session empties the reader before it has a transcript."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "hello"))
+    (let ((session (make-temp-file "session" nil nil
+                                   "{\"sessionId\":\"no-transcript-yet\"}")))
+      (unwind-protect
+          (cl-letf (((symbol-function 'claude-reader--session-file)
+                     (lambda (_) session)))
+            (claude-reader--update)
+            (should-not (claude-reader-test--shown-p "hello")))
+        (delete-file session)))))
+
 (ert-deftest claude-reader-test-header-line-percent ()
   "A highlighted limit's % is highlighted with the rest of it."
   (claude-reader-test--with-reader

@@ -276,23 +276,27 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
                           claude-reader-directory))))
 
 (defun claude-reader--current-transcript ()
-  "Return the transcript of the terminal's current session, or nil if unknown.
-Look for it only when the session has changed.  Also record the
-session's id, and make its working directory `default-directory', which
-relative file names in its messages are relative to."
-  (when-let* ((file (claude-reader--session-file claude-reader--terminal))
-              (json (claude-reader--read-json file))
-              (id (alist-get 'sessionId json)))
-    (setq claude-reader--session-id id)
-    (when-let* ((cwd (alist-get 'cwd json))
-                ((file-directory-p cwd)))
-      (setq default-directory (file-name-as-directory cwd)))
-    (if (and claude-reader--transcript
-             (equal id (file-name-base claude-reader--transcript)))
-        claude-reader--transcript
-      ;; Claude Code creates it with the first message, after the session
-      ;; file.
-      (claude-reader--find-transcript id))))
+  "Return the transcript to show, or nil for a session that has none yet.
+It is the one of the terminal's current session, or the one already shown
+when that session is unknown.  Look for it only when the session has
+changed.  Also record the session's id, and make its working directory
+`default-directory', which relative file names in its messages are
+relative to."
+  (if-let* ((file (claude-reader--session-file claude-reader--terminal))
+            (json (claude-reader--read-json file))
+            (id (alist-get 'sessionId json)))
+      (progn
+        (setq claude-reader--session-id id)
+        (when-let* ((cwd (alist-get 'cwd json))
+                    ((file-directory-p cwd)))
+          (setq default-directory (file-name-as-directory cwd)))
+        (if (and claude-reader--transcript
+                 (equal id (file-name-base claude-reader--transcript)))
+            claude-reader--transcript
+          ;; Claude Code creates it with the first message, after the session
+          ;; file.
+          (claude-reader--find-transcript id)))
+    claude-reader--transcript))
 
 (defun claude-reader--agent-file (id extension)
   "Return the file of the subagent ID, or of a subagent's own, with EXTENSION."
@@ -1707,9 +1711,9 @@ without the branches left, and keep the windows where they are."
 
 (defun claude-reader--update ()
   "Follow the terminal's session and append new transcript lines."
-  (when-let* ((transcript (claude-reader--current-transcript))
-              ((not (equal transcript claude-reader--transcript))))
-    (claude-reader--reset transcript))
+  (let ((transcript (claude-reader--current-transcript)))
+    (unless (equal transcript claude-reader--transcript)
+      (claude-reader--reset transcript)))
   (claude-reader--update-status-line)
   (when-let* ((transcript claude-reader--transcript)
               (size (file-attribute-size (file-attributes transcript))))
@@ -1827,8 +1831,8 @@ without the branches left, and keep the windows where they are."
   (let ((terminal (claude-reader--session-terminal (file-name-base transcript))))
     (claude-reader--show
      (cond (terminal (claude-reader--buffer-for terminal))
-           ;; Not a terminal's reader: after /clear, it shows the old session
-           ;; only until the new one has a message.
+           ;; Not a reader with a live terminal: it follows the terminal to
+           ;; its next session.
            ((claude-reader--past-reader transcript))
            (t (claude-reader--transcript-buffer transcript title directory))))))
 
@@ -1888,9 +1892,7 @@ In a reader buffer, quit it."
                    "This session has no terminal: \\<claude-reader-mode-map>\\[claude-reader-show-terminal] resumes it in a new one"))))
 
 (defun claude-reader-session-id ()
-  "Return the id of the terminal's current session, or nil if not known yet.
-After /clear, the reader shows the old session until the new one has a
-message."
+  "Return the id of the terminal's current session, or nil if not known yet."
   claude-reader--session-id)
 
 (defun claude-reader--shown-session-id ()
