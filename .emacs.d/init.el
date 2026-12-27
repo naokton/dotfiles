@@ -53,7 +53,7 @@ SEND is non-nil once the draft is finished to be sent.")
     "Select the terminal of the draft of SESSION, below the reader that hides it."
     (when-let* ((terminal (cadr (assoc session my/claude-draft-targets)))
                 ((buffer-live-p terminal))
-                (reader (claude-reader--reader terminal))
+                (reader (claude-reader-terminal-reader terminal))
                 (win (get-buffer-window reader)))
       (select-window win)
       (claude-reader-show-terminal)))

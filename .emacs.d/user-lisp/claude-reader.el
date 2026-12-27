@@ -224,7 +224,7 @@ HH:MM it was sent.")
   "Return the reader buffers."
   (match-buffers '(major-mode . claude-reader-mode)))
 
-(defun claude-reader--reader (terminal)
+(defun claude-reader-terminal-reader (terminal)
   "Return the reader buffer of the ghostel buffer TERMINAL, or nil."
   (seq-find (lambda (buf)
               (eq (buffer-local-value 'claude-reader--terminal buf) terminal))
@@ -1857,7 +1857,7 @@ without the branches left, and keep the windows where they are."
 
 (defun claude-reader--status-changed (_id _old _new)
   "Show the program status of this terminal in its reader's mode line."
-  (when-let* ((reader (claude-reader--reader (current-buffer))))
+  (when-let* ((reader (claude-reader-terminal-reader (current-buffer))))
     (with-current-buffer reader
       (claude-reader--show-status))))
 
@@ -1895,7 +1895,7 @@ without the branches left, and keep the windows where they are."
 
 (defun claude-reader--buffer-for (terminal)
   "Return the reader buffer of the ghostel buffer TERMINAL, creating it if needed."
-  (or (claude-reader--reader terminal)
+  (or (claude-reader-terminal-reader terminal)
       (let* ((id (or (claude-reader-terminal-session-id terminal)
                      (user-error "Claude Code is not running in this terminal")))
              (transcript (claude-reader--find-transcript id))
@@ -1979,7 +1979,7 @@ In a reader buffer, quit it."
     (when-let* ((transcript claude-reader--transcript)
                 (terminal (claude-reader--session-terminal
                            (file-name-base transcript))))
-      (unless (claude-reader--reader terminal)
+      (unless (claude-reader-terminal-reader terminal)
         (claude-reader--attach terminal))
       terminal)))
 
