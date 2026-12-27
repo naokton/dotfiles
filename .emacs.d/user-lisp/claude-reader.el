@@ -581,6 +581,22 @@ Return nil for one whose report came as a message."
           :role 'result
           :report (cons id reply))))
 
+(defun claude-reader--queued-part (attachment time)
+  "Return the part for a message that came at TIME while Claude was working.
+Return nil if ATTACHMENT is not one, or one that is not shown."
+  (let* ((mode (alist-get 'commandMode attachment))
+         (prompt (alist-get 'prompt attachment))
+         (origin (alist-get 'origin attachment))
+         (human (and (equal mode "prompt")
+                     (member (alist-get 'kind origin) '(nil "human")))))
+    (when (equal (alist-get 'type attachment) "queued_command")
+      (cond ((claude-reader--handback origin time 'result))
+            ((and (equal mode "task-notification") (stringp prompt))
+             ;; Of these, show only subagents' reports.
+             (let ((event (claude-reader--notification prompt time)))
+               (and (plist-get (cdr event) :report) event)))
+            (t (claude-reader--prompt prompt time human 'queued))))))
+
 (defun claude-reader--block-part (block entry)
   "Return the part to show for BLOCK of Claude's message ENTRY, or nil."
   (pcase (alist-get 'type block)
@@ -661,25 +677,9 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
                     part))))
          ;; A message the user sent while Claude was working.
          ("attachment"
-          (let* ((attachment (alist-get 'attachment entry))
-                 (origin (alist-get 'origin attachment))
-                 (kind (alist-get 'kind origin))
-                 (prompt (alist-get 'prompt attachment))
-                 (human (and (equal (alist-get 'commandMode attachment) "prompt")
-                             (member kind '(nil "human")))))
-            (when-let* (((equal (alist-get 'type attachment) "queued_command"))
-                        (part (cond
-                               ((claude-reader--handback origin time 'result))
-                               ((and (equal (alist-get 'commandMode attachment)
-                                            "task-notification")
-                                     (stringp prompt))
-                                ;; Of these, show only subagents' reports.
-                                (let ((event (claude-reader--notification
-                                              prompt time)))
-                                  (and (plist-get (cdr event) :report) event)))
-                               (t (claude-reader--prompt
-                                   prompt time human 'queued)))))
-              (list part))))
+          (when-let* ((part (claude-reader--queued-part
+                             (alist-get 'attachment entry) time)))
+            (list part)))
          ("assistant"
           (append
            (seq-keep (lambda (block) (claude-reader--block-part block entry))
