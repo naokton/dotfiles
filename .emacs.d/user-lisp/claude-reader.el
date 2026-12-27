@@ -19,6 +19,9 @@
 ;; A past session, opened from claude-reader-history.el, has no terminal
 ;; until `claude-reader-show-terminal' resumes it in a new one.
 ;;
+;; A reader of a terminal has the session's title of claude-reader-history's
+;; list in its name.  Finding it needs ripgrep.
+;;
 ;; Claude Code saves the fork that `claude-reader-btw' asks in as a session of
 ;; its own, named "btw: QUESTION".
 ;;
@@ -53,6 +56,9 @@
 (autoload 'ghostel--goto-file-location "ghostel-links")
 (autoload 'ghostel-exec "ghostel")
 (defvar ghostel-program-status)
+
+;; Not required: claude-reader-history.el requires this file.
+(autoload 'claude-reader-history-title "claude-reader-history")
 
 (defgroup claude-reader nil
   "Read Claude Code messages in a variable-pitch buffer."
@@ -1773,18 +1779,26 @@ without the branches left, and keep the windows where they are."
     (claude-reader--attach terminal)
     (current-buffer)))
 
+(defun claude-reader--terminal-title (terminal transcript)
+  "Return the title of TERMINAL's session, whose file is TRANSCRIPT or nil."
+  (or (and transcript (claude-reader-history-title transcript))
+      ;; Before the first message: TITLE of "*ghostel: TITLE*".
+      (string-trim (buffer-name terminal)
+                   "\\*\\(?:ghostel: \\)?" "\\*\\(?:<[0-9]+>\\)?")))
+
 (defun claude-reader--buffer-for (terminal)
   "Return the reader buffer of the ghostel buffer TERMINAL, creating it if needed."
   (or (claude-reader--reader terminal)
-      (when-let* ((id (claude-reader-terminal-session-id terminal))
-                  (transcript (claude-reader--find-transcript id))
-                  (reader (claude-reader--past-reader transcript)))
-        (with-current-buffer reader (claude-reader--attach terminal))
-        reader)
-      (progn
-        (unless (claude-reader--session-file terminal)
-          (user-error "Claude Code is not running in this terminal"))
-        (claude-reader--new-reader (buffer-name terminal) terminal))))
+      (let* ((id (or (claude-reader-terminal-session-id terminal)
+                     (user-error "Claude Code is not running in this terminal")))
+             (transcript (claude-reader--find-transcript id))
+             (past (and transcript (claude-reader--past-reader transcript))))
+        (if past
+            (with-current-buffer past
+              (claude-reader--attach terminal)
+              (current-buffer))
+          (claude-reader--new-reader
+           (claude-reader--terminal-title terminal transcript) terminal)))))
 
 (defun claude-reader--show (reader)
   (with-current-buffer reader (claude-reader--update))

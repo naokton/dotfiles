@@ -81,6 +81,16 @@ NAME is relative to the projects directory, and AGE in seconds."
                            (claude-reader-history--sessions))
                    '(("new" "two lines") ("old" "名前"))))))
 
+(ert-deftest claude-reader-history-test-terminal-reader-name ()
+  "A terminal's reader is named with the session's title in the list."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl" 1
+                  (claude-reader-history-test--directory "/w")
+                  (claude-reader-history-test--line
+                   '(type . "custom-title") '(customTitle . "名前"))))
+    (should (equal (claude-reader-test--reader-name "Other" "1")
+                   "*Claude reader: 名前*"))))
+
 (ert-deftest claude-reader-history-test-search-messages-only ()
   "Only what the user and Claude wrote matches, with all the words."
   (claude-reader-history-test--with-files

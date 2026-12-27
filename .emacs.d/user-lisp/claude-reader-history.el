@@ -60,12 +60,13 @@
                            (claude-reader-history--root))))
       (goto-char next))))
 
-(defun claude-reader-history--titles ()
-  "Return a hash table from transcripts to (RANK . TITLE), of the highest rank."
+(defun claude-reader-history--titles (&optional files)
+  "Return a hash table from transcripts to (RANK . TITLE), of the highest rank.
+The transcripts are FILES, or all if nil."
   (let ((titles (make-hash-table :test #'equal)))
     (with-temp-buffer
       (claude-reader-history--rg
-       nil "--regexp=^\\{\"type\":\"(custom-title|ai-title|last-prompt)\",\"(customTitle|aiTitle|lastPrompt)\":")
+       files "--regexp=^\\{\"type\":\"(custom-title|ai-title|last-prompt)\",\"(customTitle|aiTitle|lastPrompt)\":")
       (claude-reader-history--each-line
        (lambda (file)
          (when-let* ((entry (ignore-errors (claude-reader--parse-entry)))
@@ -76,6 +77,14 @@
                      ((>= (car title) (car (gethash file titles '(0))))))
            (puthash file title titles)))))
     titles))
+
+(defun claude-reader-history-title (file &optional titles)
+  "Return the title of the transcript FILE, or nil when it has none.
+TITLES is from `claude-reader-history--titles', if already at hand."
+  (when-let* ((title (cdr (gethash file (or titles
+                                            (claude-reader-history--titles
+                                             (list file)))))))
+    (truncate-string-to-width (string-clean-whitespace title) 100 nil nil "…")))
 
 (defun claude-reader-history--directories ()
   "Return a hash table from transcripts to the directory each started in."
@@ -101,10 +110,8 @@
                    ((not (string-prefix-p "agent-" (file-name-nondirectory file)))))
          (push (list :file file
                      :time (file-attribute-modification-time attributes)
-                     :title (truncate-string-to-width
-                             (string-clean-whitespace
-                              (cdr (gethash file titles '(0 . "(untitled)"))))
-                             100 nil nil "…")
+                     :title (or (claude-reader-history-title file titles)
+                                "(untitled)")
                      :directory directory)
                sessions)))
      (claude-reader-history--directories))

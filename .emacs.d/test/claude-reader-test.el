@@ -1271,6 +1271,22 @@ META is what its .meta.json has, and ENTRIES its messages."
     (should (eq (get-text-property 0 'face (cdr (claude-reader--parse-usage saved)))
                 face))))
 
+(defun claude-reader-test--reader-name (title id)
+  "Return the name of the reader of a new terminal, titled TITLE, that runs ID."
+  (let ((terminal (generate-new-buffer (format "*ghostel: %s*" title))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'claude-reader-terminal-session-id)
+                   (lambda (_) id))
+                  ((symbol-function 'claude-reader--show-status) #'ignore))
+          (let ((reader (claude-reader--buffer-for terminal)))
+            (prog1 (buffer-name reader)
+              (kill-buffer reader))))
+      (kill-buffer terminal))))
+
+(ert-deftest claude-reader-test-reader-name ()
+  (should (equal (claude-reader-test--reader-name "Fix the bug" "no-transcript-yet")
+                 "*Claude reader: Fix the bug*")))
+
 (ert-deftest claude-reader-test-header-line-percent ()
   "A highlighted limit's % is highlighted with the rest of it."
   (claude-reader-test--with-reader
