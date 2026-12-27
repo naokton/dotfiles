@@ -1365,6 +1365,7 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-visual-wrap)
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-ignore-margin-clicks)
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-hide-quote-marks)
+  (markdown-ts-view-mode-hook . my/markdown-keep-point-after-clicks)
   :config
   (defvar-keymap my/markdown-outline-override-map
     :doc "`outline-minor-mode-map' without its bindings for clicks in the margins."
@@ -1418,6 +1419,21 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
       :feature 'paragraph
       '([(block_quote_marker) (block_continuation)]
         @my-markdown-fontify-quote-mark))))
+  ;; Workaround for Emacs 31.1.90. After each command, Emacs moves point away
+  ;; from hidden markup. This goes wrong on the character right after the markup:
+  ;; - A click on it puts point on the next character, if point was after it.
+  ;; - Dragging back to it leaves it out of the region.
+  ;; - C-a or M-m on it goes to the line above, if the markup starts the line.
+  (defun my/markdown-keep-point ()
+    (when (and (memq this-command '(mouse-set-point mouse-set-region seq-home
+                                    beginning-of-visual-line back-to-indentation))
+               ;; Folded text is hidden by an overlay. There, let Emacs move
+               ;; point, or it would stay inside the fold.
+               (eq (get-char-property (point) 'invisible)
+                   (get-text-property (point) 'invisible)))
+      (setq disable-point-adjustment t)))
+  (defun my/markdown-keep-point-after-clicks ()
+    (add-hook 'post-command-hook #'my/markdown-keep-point nil t))
   ;; Workaround for Emacs 31.1.90. RET in a code block fails with
   ;; "number-or-marker-p, many" because ddskk advises `newline', and
   ;; `func-arity' of an advised function returns (0 . many).
