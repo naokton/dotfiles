@@ -1340,6 +1340,16 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
     ;; Match the fixed-pitch list markers and leading whitespace.
     (add-function :filter-return (local 'adaptive-fill-function)
                   (lambda (prefix)
+                    ;; Indent wrapped lines by the spaces shown in place of the
+                    ;; quote marks. Not while editing, as auto-fill would insert
+                    ;; the spaces.
+                    (when (and markdown-ts-hide-markup
+                               (derived-mode-p 'markdown-ts-view-mode)
+                               (looking-at "[ \t>]*>[ \t>]*"))
+                      (let ((spaces (replace-regexp-in-string
+                                     "> ?" "  " (match-string-no-properties 0))))
+                        (when (length> spaces (length prefix))
+                          (setq prefix spaces))))
                     (and prefix (propertize prefix 'face 'fixed-pitch)))
                   '((name . my/fixed-pitch-prefix)))
     ;; The default also takes the ** of bold text, the # of a heading and
@@ -1354,6 +1364,7 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
   :hook
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-visual-wrap)
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-ignore-margin-clicks)
+  ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-hide-quote-marks)
   :config
   (defvar-keymap my/markdown-outline-override-map
     :doc "`outline-minor-mode-map' without its bindings for clicks in the margins."
@@ -1381,6 +1392,32 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
     (pcase-let ((`(,beg ,end ,url) args))
       (list beg end
             (replace-regexp-in-string "\\`mailto:\\([a-z]+://\\)" "\\1" url))))
+  ;; Workaround for two bugs in Emacs 31.1.90 when markup is hidden. The
+  ;; > on the first line of a quote is hidden correctly, but on the other lines:
+  ;; - The > stays visible in a list or code block inside the quote, on lines
+  ;;   with only a >, and on the line after such a line.
+  ;; - In a quote inside a list, the indentation is hidden along with the >.
+  ;; This shows each >, with any space after it, as two spaces. Hiding it would
+  ;; leave the lines unaligned, as `visual-wrap-prefix-mode' would indent only
+  ;; some of them.
+  (defun my-markdown-fontify-quote-mark (node &rest _)
+    (let ((beg (treesit-node-start node)))
+      (when (and markdown-ts-hide-markup
+                 ;; Skip code fences, whose lines the view mode hides.
+                 (not (get-text-property (save-excursion (goto-char beg) (pos-eol))
+                                         'invisible)))
+        (add-text-properties
+         beg (treesit-node-end node)
+         (list 'invisible nil 'face 'fixed-pitch
+               'display (replace-regexp-in-string
+                         "> ?" "  " (treesit-node-text node t)))))))
+  (defun my/markdown-hide-quote-marks ()
+    (treesit-add-font-lock-rules
+     (treesit-font-lock-rules
+      :language 'markdown
+      :feature 'paragraph
+      '([(block_quote_marker) (block_continuation)]
+        @my-markdown-fontify-quote-mark))))
   ;; Workaround for Emacs 31.1.90. RET in a code block fails with
   ;; "number-or-marker-p, many" because ddskk advises `newline', and
   ;; `func-arity' of an advised function returns (0 . many).
