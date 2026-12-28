@@ -694,7 +694,8 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
 ;; So the inline parser skips headers, and font-lock gives them their faces.
 ;;
 ;; A CJK font's lines are often taller than the others, which would make the
-;; rows uneven, so its characters are displayed smaller, as agent-shell does.
+;; rows uneven, so its characters are displayed smaller, as agent-shell does,
+;; and cells are wrapped and padded by the width they have then.
 ;; The pipes, and the dashes below the header, are displayed as box-drawing
 ;; characters, which join into lines when the rows are even.
 ;;
@@ -756,22 +757,29 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
                (claude-reader--cell-links (string-replace "\0" "\\|" cell))))
             (split-string row "|"))))
 
+(defvar claude-reader--cjk-ratio 1
+  "The displayed width of CJK characters, relative to their `string-width'.")
+
+(defun claude-reader--columns (text)
+  "Return the width in columns, maybe a fraction, that TEXT is displayed in."
+  (- (string-width text)
+     (* (- 1 claude-reader--cjk-ratio)
+        (string-width (replace-regexp-in-string "\\C|+" "" text)))))
+
 (defun claude-reader--space-to (n column)
   "Return N spaces, displayed as one that stretches to COLUMN."
-  (if (<= n 0)
-      ""
-    (propertize (make-string n ?\s)
-                'claude-reader-display `(space :align-to ,column))))
+  (propertize (make-string n ?\s)
+              'claude-reader-display `(space :align-to ,column)))
 
-(defun claude-reader--pad (text width align column)
-  "Return TEXT, starting at COLUMN, padded to WIDTH columns plus a space.
-ALIGN is left, right, center or unspecified."
-  (let* ((gap (max 0 (- width (string-width text))))
-         (left (pcase align
-                 ('right gap)
-                 ('center (/ gap 2))
-                 (_ 0))))
-    (concat (claude-reader--space-to left (+ column left))
+(defun claude-reader--pad (text width chars align column)
+  "Return TEXT padded with spaces, and one more space on each side.
+CHARS is the padded width by `string-width', and WIDTH the width it is
+displayed in, from COLUMN.  ALIGN is left, right, center or unspecified."
+  (let* ((part (pcase align ('right 1) ('center 0.5) (_ 0)))
+         (gap (max 0 (- chars (string-width text))))
+         (left (floor (* part gap)))
+         (shown (* part (max 0 (- width (claude-reader--columns text))))))
+    (concat (claude-reader--space-to (1+ left) (+ column shown))
             text
             (claude-reader--space-to (- (1+ gap) left) (+ column width 1)))))
 
@@ -787,27 +795,45 @@ No column is reduced below 8, even if the table does not fit then."
     fitted))
 
 (defun claude-reader--wrap-cell (text width)
-  "Return the cell TEXT as a list of lines of at most WIDTH columns.
+  "Return the cell TEXT as a list of lines displayed in at most WIDTH columns.
 Break it at spaces and between Japanese characters, or else in a word."
-  (if (<= (string-width text) width)
+  (if (<= (claude-reader--columns text) width)
       (list text)
     (with-temp-buffer
       (insert text)
-      (let ((fill-column width)
-            ;; Kinsoku may otherwise make a line longer than WIDTH, to keep
-            ;; a 、 off the start of the next.
-            (kinsoku-limit 1))
-        (fill-region (point-min) (point-max) nil t))
       (goto-char (point-min))
-      (while (not (eobp))
-        (when (> (move-to-column width) width)
-          (backward-char))
-        (if (eolp) (forward-line 1) (insert "\n")))
-      (split-string (buffer-string) "\n" t "[ \t]+"))))
+      ;; Not `fill-region', which counts a CJK character as two columns.
+      (let ((kinsoku-limit 1)
+            (lines nil))
+        (while (not (eobp))
+          (let ((beg (point))
+                (room width))
+            (while-let ((char (char-after))
+                        ;; Not `claude-reader--columns', too slow per character.
+                        (left (- room (* (char-width char)
+                                         (if (aref (char-category-set char) ?|)
+                                             claude-reader--cjk-ratio
+                                           1))))
+                        ((>= left 0)))
+              (setq room left)
+              (forward-char 1))
+            (unless (eobp)
+              (let ((end (point)))
+                ;; Kinsoku may otherwise make a line longer than WIDTH, to
+                ;; keep a 、 off the start of the next.
+                (setq fill-column (current-column))
+                (forward-char 1)
+                (fill-move-to-break-point beg)
+                (when (> (point) end)
+                  (goto-char end))))
+            (push (string-trim-right (buffer-substring beg (point))) lines)
+            (skip-chars-forward " \t")))
+        (nreverse lines)))))
 
-(defun claude-reader--format-row (cells widths &optional aligns)
+(defun claude-reader--format-row (cells widths chars &optional aligns)
   "Return the table row of CELLS, aligned, with its cells wrapped to WIDTHS.
-It is several lines if a cell is.  ALIGNS are the columns' alignments.
+It is several lines if a cell is.  CHARS are the columns' widths by
+`string-width', and ALIGNS their alignments.
 The parser ends a table at a row of spaces, so an empty row gets a
 no-break space, displayed as padding too."
   (when (seq-every-p #'string-empty-p cells)
@@ -823,54 +849,61 @@ no-break space, displayed as padding too."
           (string-join
            (seq-map-indexed
             (lambda (width i)
-              (prog1 (concat pipe " "
+              (prog1 (concat pipe
                              (claude-reader--pad (or (nth n (nth i wrapped)) "")
-                                                 width (nth i aligns) column))
+                                                 width (nth i chars)
+                                                 (nth i aligns) column))
                 (setq column (+ column width 3))))
             widths))
           pipe)))
      (number-sequence 0 (1- (apply #'max (mapcar #'length wrapped))))
      "\n")))
 
-(defun claude-reader--table-rule (widths)
+(defun claude-reader--table-rule (widths chars)
   ;; With spaces, or the parser takes the row above for a header.
   (claude-reader--format-row
    (mapcar (lambda (width)
              (string-join (make-list (/ (1+ width) 2) "-") " "))
            widths)
-   widths))
+   widths chars))
 
-(defun claude-reader--line-height (text)
-  "Return the height in pixels of a line of TEXT in a table."
+(defun claude-reader--height (scale)
+  ;; A bare number would be relative to the default face, which
+  ;; `text-scale-mode' changes but a `fixed-pitch' with its own size ignores.
+  `(height (* ,scale height)))
+
+(defun claude-reader--text-size (text &optional scale)
+  "Return the width and height in pixels of TEXT in a table, its font times SCALE."
   (let ((remapping face-remapping-alist))
     (with-temp-buffer
       ;; `variable-pitch-mode' changes the font of CJK text in tables too.
       (setq-local face-remapping-alist remapping)
-      (insert (propertize text 'face 'fixed-pitch))
-      ;; It leaves out what the window has scrolled of its top line.
-      (+ (cdr (buffer-text-pixel-size)) (window-vscroll nil t)))))
+      (insert (propertize text 'face 'fixed-pitch
+                          'display (and scale (claude-reader--height scale))))
+      (let ((size (buffer-text-pixel-size)))
+        ;; It leaves out what the window has scrolled of its top line.
+        (cons (car size) (+ (cdr size) (window-vscroll nil t)))))))
 
-(defun claude-reader--even-rows (table)
-  "Return TABLE with its CJK characters as tall as the others."
-  (let ((scale (/ (float (claude-reader--line-height "a"))
-                  (claude-reader--line-height "あ"))))
-    (if (>= scale 1)
-        table
-      (replace-regexp-in-string
-       "\\c|+" (lambda (text)
-                 (propertize text 'claude-reader-display `(height ,scale)))
-       table t t))))
+(defun claude-reader--scale-cjk (table scale)
+  "Return TABLE with the font of its CJK characters multiplied by SCALE."
+  (replace-regexp-in-string
+   "\\c|+" (lambda (text)
+             (propertize text 'claude-reader-display (claude-reader--height scale)))
+   table t t))
 
-(defun claude-reader--header-rule (widths aligns)
+(defun claude-reader--header-rule (widths chars aligns)
   "Return the dashes below a table's header, displayed as a line."
   (let ((draw (lambda (text line)
                 (propertize text 'claude-reader-display line))))
     (concat (funcall draw "|" "├")
-            (mapconcat (lambda (dashes)
-                         (funcall draw (concat " " dashes " ")
-                                  (make-string (+ 2 (length dashes)) ?─)))
-                       (seq-mapn #'markdown-ts--table-make-aligner widths aligns)
-                       (funcall draw "|" "┼"))
+            (string-join
+             (seq-mapn (lambda (width chars align)
+                         (funcall draw
+                                  (concat " " (markdown-ts--table-make-aligner chars align)
+                                          " ")
+                                  (make-string (+ 2 width) ?─)))
+                       widths chars aligns)
+             (funcall draw "|" "┼"))
             (funcall draw "|" "┤"))))
 
 (defun claude-reader--fontify-table-headers (limit)
@@ -883,7 +916,13 @@ no-break space, displayed as padding too."
 
 (defun claude-reader--format-table (rows &optional width)
   "Return the table ROWS aligned, and wrapped to WIDTH if non-nil."
-  (let* ((aligns (mapcar (lambda (cell)
+  (let* ((latin (claude-reader--text-size "a"))
+         (scale (/ (float (cdr latin)) (cdr (claude-reader--text-size "あ"))))
+         ;; Nil if they are as tall already.
+         (scale (and (< scale 1) scale))
+         (claude-reader--cjk-ratio
+          (/ (car (claude-reader--text-size "あ" scale)) 2.0 (car latin)))
+         (aligns (mapcar (lambda (cell)
                            (cond ((and (string-prefix-p ":" cell)
                                        (string-suffix-p ":" cell))
                                   'center)
@@ -891,27 +930,36 @@ no-break space, displayed as padding too."
                                  ((string-prefix-p ":" cell) 'left)
                                  (t 'unspecified)))
                          (nth 1 rows)))
-         (widths (seq-map-indexed
-                  (lambda (_ i)
-                    (apply #'max 3 (mapcar (lambda (row)
-                                             (string-width (or (nth i row) "")))
-                                           (cons (car rows) (cddr rows)))))
-                  aligns))
+         (widest (lambda (measure)
+                   (seq-map-indexed
+                    (lambda (_ i)
+                      (apply #'max 3
+                             (mapcar (lambda (row)
+                                       (ceiling (funcall measure (or (nth i row) ""))))
+                                     (cons (car rows) (cddr rows)))))
+                    aligns)))
+         (widths (funcall widest #'claude-reader--columns))
          (widths (if width (claude-reader--fit-widths widths width) widths))
-         (format-row (lambda (row) (claude-reader--format-row row widths aligns)))
-         (body (mapcar format-row (cddr rows))))
-    (propertize
-     (claude-reader--even-rows
-      (string-join
-       (append (list (propertize (funcall format-row (car rows))
-                                 'claude-reader-table-header t)
-                     (claude-reader--header-rule widths aligns))
-               (if (seq-some (lambda (row) (string-search "\n" row)) body)
-                   (let ((rule (claude-reader--table-rule widths)))
-                     (cdr (mapcan (lambda (row) (list rule row)) body)))
-                 body))
-       "\n"))
-     'claude-reader-table rows)))
+         ;; By `string-width', to align the text too, for when it is copied.
+         (chars (seq-mapn (lambda (width chars)
+                            (min chars
+                                 (ceiling width (min 1 claude-reader--cjk-ratio))))
+                          widths (funcall widest #'string-width)))
+         (format-row (lambda (row)
+                       (claude-reader--format-row row widths chars aligns)))
+         (body (mapcar format-row (cddr rows)))
+         (table (string-join
+                 (append (list (propertize (funcall format-row (car rows))
+                                           'claude-reader-table-header t)
+                               (claude-reader--header-rule widths chars aligns))
+                         (if (seq-some (lambda (row) (string-search "\n" row)) body)
+                             (let ((rule (claude-reader--table-rule widths chars)))
+                               (cdr (mapcan (lambda (row) (list rule row)) body)))
+                           body))
+                 "\n")))
+    (propertize (if scale (claude-reader--scale-cjk table scale) table)
+                'claude-reader-table rows
+                'claude-reader-layout (list widths scale claude-reader--cjk-ratio))))
 
 ;;; Buttons
 
@@ -1190,7 +1238,9 @@ the reader, the narrowest counts."
             (let* ((beg (prop-match-beginning match))
                    (end (prop-match-end match))
                    (table (claude-reader--format-table (prop-match-value match) width)))
-              (unless (equal table (buffer-substring-no-properties beg end))
+              ;; Not at BEG: its character is kept below, with an old layout.
+              (unless (equal (get-text-property 1 'claude-reader-layout table)
+                             (get-text-property (1+ beg) 'claude-reader-layout))
                 (when-let* ((fold (get-char-property beg 'claude-reader-fold))
                             ((<= beg (overlay-start fold))))
                   (push fold folds))
