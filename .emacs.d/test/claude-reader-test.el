@@ -1271,14 +1271,14 @@ META is what its .meta.json has, and ENTRIES its messages."
     (claude-reader-test--with-reader
         ((claude-reader-test--prompt "u1" nil "one")
          ;; The system prompt, read before the first reply, does not count.
-         (funcall done "a1" "u1" 58000 4000)
+         (funcall done "a1" "u1" 58000 340)
          (claude-reader-test--prompt "u2" "a1" "two")
          (funcall done "a2" "u2" 65000 2000)
          (claude-reader-test--prompt "u3" "a2" "compacted")
          (funcall done "a3" "u3" 30000 1000)
          (claude-reader-test--prompt "u4" "a3" "no reply")
          (claude-reader-test--prompt "u5" "u4" "[Request interrupted by user]"))
-      (dolist (end '("0s · +4k" "0s · +5k" "0s · -36k" "interrupted after 0s"))
+      (dolist (end '("0s · +340" "0s · +8.7k" "0s · -36k" "interrupted after 0s"))
         (should (claude-reader-test--shown-p (concat " · " end "\n")))))))
 
 (ert-deftest claude-reader-test-malformed-model ()
