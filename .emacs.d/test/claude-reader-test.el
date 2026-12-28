@@ -204,7 +204,8 @@ USAGE is an alist of the tokens."
              (lambda (text &optional scale)
                (cond ((equal text "a") '(10 . 20))
                      (scale '(15 . 20))
-                     (t '(20 . 25))))))
+                     (t '(20 . 25)))))
+            ((symbol-function 'frame-char-width) (lambda (&rest _) 10)))
     (let ((table (claude-reader--markdown-block
                   "| a | b |\n|---|--:|\n| 日本語の文章です | x |" 19)))
       (should (equal (substring-no-properties table)
@@ -217,7 +218,45 @@ USAGE is an alist of the tokens."
         (unless (string-match-p "--" line)
           (should (equal (get-text-property (1- (string-search "|" line 1))
                                             'claude-reader-display line)
-                         '(space :align-to 12))))))))
+                         '(space :align-to (12 . width)))))))))
+
+(ert-deftest claude-reader-test-table-follows-text-scale ()
+  "Tables are laid out again when `text-scale-mode' changes the size of the font."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--reply "a1" nil "| a | b |\n|-|-|\n| one two three | x |"))
+    (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) 25)))
+      (claude-reader--wrap-tables (selected-window))
+      (should (string-search "| one two three | x" (claude-reader-test--text)))
+      (goto-char (claude-reader-test--find "three"))
+      (cl-letf (((symbol-function 'claude-reader--text-size)
+                 (lambda (text &optional _) (if (equal text "a") '(2 . 2) '(4 . 2)))))
+        (text-scale-set 1))
+      ;; Half as many columns, each twice as wide.
+      (should (string-search "| one two  | x" (claude-reader-test--text)))
+      (should (get-text-property (point) 'claude-reader-table))
+      (goto-char (claude-reader-test--find " | x"))
+      (should (equal (get-text-property (point) 'claude-reader-display)
+                     '(space :align-to (11 . width)))))))
+
+(ert-deftest claude-reader-test-table-keeps-row ()
+  "Point and the start of the window stay on their rows when a table is wrapped."
+  (claude-reader-test--with-reader ()
+    (claude-reader-test--add
+     (claude-reader-test--reply
+      "a1" nil (concat "| a | b |\n|-|-|\n"
+                       (mapconcat (lambda (n) (format "| row%d | %s |\n" n
+                                                      (make-string 60 ?x)))
+                                  (number-sequence 10 40)))))
+    (cl-letf* ((width 100)
+               ((symbol-function 'window-body-width) (lambda (&rest _) width)))
+      (claude-reader--wrap-tables (selected-window))
+      (set-window-start nil (claude-reader-test--find "| row20"))
+      (goto-char (claude-reader-test--find "row30"))
+      (dolist (new '(30 100))
+        (setq width new)
+        (claude-reader--wrap-tables (selected-window))
+        (should (looking-at-p "| row30"))
+        (should (= (window-start) (claude-reader-test--find "| row20")))))))
 
 (ert-deftest claude-reader-test-table-wrapped-after-period ()
   "A line can end after a period with one space."

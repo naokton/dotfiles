@@ -256,7 +256,8 @@ PREFIX is nil in a code block, where the line's own indent is used."
   (add-function :filter-return (local 'adaptive-fill-function)
                 #'claude-reader--fill-prefix '((depth . -100)))
   ;; After `center-margin-mode', which sets the margins there.
-  (add-hook 'window-size-change-functions #'claude-reader--wrap-tables 90 t))
+  (add-hook 'window-size-change-functions #'claude-reader--wrap-tables 90 t)
+  (add-hook 'text-scale-mode-hook #'claude-reader--rewrap-tables nil t))
 
 ;;; Sessions
 
@@ -768,8 +769,9 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
 
 (defun claude-reader--space-to (n column)
   "Return N spaces, displayed as one that stretches to COLUMN."
+  ;; In widths of the font, as a bare number would ignore `text-scale-mode'.
   (propertize (make-string n ?\s)
-              'claude-reader-display `(space :align-to ,column)))
+              'claude-reader-display `(space :align-to (,column . width))))
 
 (defun claude-reader--pad (text width chars align column)
   "Return TEXT padded with spaces, and one more space on each side.
@@ -840,7 +842,7 @@ The parser ends a table at a row of spaces, so an empty row gets a
 no-break space, displayed as padding too."
   (when (seq-every-p #'string-empty-p cells)
     (setq cells (list (propertize "\u00a0"
-                                  'claude-reader-display '(space :align-to 3)))
+                                  'claude-reader-display '(space :align-to (3 . width))))
           aligns nil))
   (let ((wrapped (seq-mapn #'claude-reader--wrap-cell cells widths))
         (pipe (propertize "|" 'claude-reader-display "│")))
@@ -917,7 +919,8 @@ no-break space, displayed as padding too."
                        '(markdown-ts-table-header markdown-ts-table))))
 
 (defun claude-reader--format-table (rows &optional width)
-  "Return the table ROWS aligned, and wrapped to WIDTH if non-nil."
+  "Return the table ROWS aligned, and wrapped to WIDTH if non-nil.
+WIDTH is in columns of the unscaled font."
   (let* ((latin (claude-reader--text-size "a"))
          (scale (/ (float (cdr latin)) (cdr (claude-reader--text-size "あ"))))
          ;; Nil if they are as tall already.
@@ -941,7 +944,10 @@ no-break space, displayed as padding too."
                                      (cons (car rows) (cddr rows)))))
                     aligns)))
          (widths (funcall widest #'claude-reader--columns))
-         (widths (if width (claude-reader--fit-widths widths width) widths))
+         (widths (if width
+                     (claude-reader--fit-widths
+                      widths (floor (* width (frame-char-width)) (car latin)))
+                   widths))
          ;; By `string-width', to align the text too, for when it is copied.
          (chars (seq-mapn (lambda (width chars)
                             (min chars
@@ -950,15 +956,20 @@ no-break space, displayed as padding too."
          (format-row (lambda (row)
                        (claude-reader--format-row row widths chars aligns)))
          (body (mapcar format-row (cddr rows)))
-         (table (string-join
-                 (append (list (propertize (funcall format-row (car rows))
-                                           'claude-reader-table-header t)
-                               (claude-reader--header-rule widths chars aligns))
-                         (if (seq-some (lambda (row) (string-search "\n" row)) body)
-                             (let ((rule (claude-reader--table-rule widths chars)))
-                               (cdr (mapcan (lambda (row) (list rule row)) body)))
-                           body))
-                 "\n")))
+         (rule (and (seq-some (lambda (row) (string-search "\n" row)) body)
+                    (concat (claude-reader--table-rule widths chars) "\n")))
+         (header (concat (propertize (funcall format-row (car rows))
+                                     'claude-reader-table-header t)
+                         "\n" (claude-reader--header-rule widths chars aligns)))
+         (table (substring
+                 (string-join
+                  (seq-map-indexed
+                   (lambda (row i)
+                     (propertize (concat row "\n"
+                                         (and (< 0 i (length body)) rule))
+                                 'claude-reader-table-row i))
+                   (cons header body)))
+                 0 -1)))
     (propertize (if scale (claude-reader--scale-cjk table scale) table)
                 'claude-reader-table rows
                 'claude-reader-layout (list widths scale claude-reader--cjk-ratio))))
@@ -1228,17 +1239,24 @@ Do nothing if the width is the same as before.  When several windows show
 the reader, the narrowest counts."
   (with-current-buffer (window-buffer window)
     ;; A line as wide as the window wraps on a text terminal.
-    (let ((width (1- (apply #'min (mapcar #'window-body-width
-                                          (get-buffer-window-list nil nil t)))))
-          (folds nil)
-          (inhibit-read-only t))
+    (let* ((windows (get-buffer-window-list nil nil t))
+           (width (1- (apply #'min (mapcar #'window-body-width windows))))
+           (folds nil)
+           (inhibit-read-only t))
       (unless (eql width claude-reader--width)
         (setq claude-reader--width width)
-        (save-excursion
+        (let* ((origin (point-marker))
+               (starts (mapcar (lambda (w) (copy-marker (window-start w))) windows))
+               (points (mapcar (lambda (w) (copy-marker (window-point w))) windows))
+               (marks (cons origin (append starts points))))
           (goto-char (point-min))
           (while-let ((match (text-property-search-forward 'claude-reader-table)))
             (let* ((beg (prop-match-beginning match))
                    (end (prop-match-end match))
+                   (inside (seq-filter (lambda (mark) (< beg mark end)) marks))
+                   (rows (mapcar (lambda (mark)
+                                   (get-text-property mark 'claude-reader-table-row))
+                                 inside))
                    (table (claude-reader--format-table (prop-match-value match) width)))
               ;; Not at BEG: its character is kept below, with an old layout.
               (unless (equal (get-text-property 1 'claude-reader-layout table)
@@ -1253,9 +1271,27 @@ the reader, the narrowest counts."
                 (put-text-property beg (point) 'claude-reader-uuid
                                    (get-text-property beg 'claude-reader-uuid))
                 (delete-char (- end beg 1))
-                (claude-reader--make-links beg (point))))))
+                ;; The marks are at the end of the table now: move them back
+                ;; to the start of their rows.
+                (seq-mapn (lambda (mark row)
+                            (set-marker mark (text-property-any
+                                              beg (point) 'claude-reader-table-row row)))
+                          inside rows)
+                (claude-reader--make-links beg (point)))))
+          (goto-char origin)
+          (seq-mapn (lambda (w start point)
+                      (unless (= start (window-start w))
+                        (set-window-start w start t))
+                      (set-window-point w point))
+                    windows starts points))
         ;; A fold that starts in a table lost its place.
         (mapc #'claude-reader--fit-fold (delete-dups folds))))))
+
+(defun claude-reader--rewrap-tables ()
+  "Fit the reader's tables again, after the size of its text changed."
+  (setq claude-reader--width nil)
+  (when-let* ((window (get-buffer-window nil t)))
+    (claude-reader--wrap-tables window)))
 
 ;;; Folding
 
