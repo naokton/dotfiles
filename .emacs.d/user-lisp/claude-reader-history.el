@@ -81,7 +81,7 @@ The titles are as `claude-reader--newer-title' returns them."
   (let ((directories (make-hash-table :test #'equal)))
     (with-temp-buffer
       (claude-reader-history--rg
-       nil "--max-count=1" "--only-matching" "--regexp=\"cwd\":\"([^\"\\\\]|\\\\.)*\"")
+       nil "--max-count=1" "--only-matching" "--regexp=\"cwd\":\"([^\"\\\\\\x00]|\\\\.)*\"")
       (claude-reader-history--each-line
        (lambda (file)
          (unless (gethash file directories)

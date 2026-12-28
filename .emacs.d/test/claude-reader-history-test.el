@@ -127,6 +127,7 @@ NAME is relative to the projects directory."
   "A transcript with NUL bytes, as after a crash, is listed and searched."
   (claude-reader-history-test--with-files
       (list (list "-w/1.jsonl"
+                  (concat "{\"cwd\":\"/w" (make-string 200 0) "{\"type\":\"mode\"}\n")
                   (claude-reader-history-test--directory "/w")
                   (claude-reader-test--prompt "1" "a" "one needle")
                   (concat (make-string 200 0) "\n")
