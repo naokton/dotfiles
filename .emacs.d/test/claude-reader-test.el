@@ -21,10 +21,13 @@
 ;;; Transcript entries
 
 (defun claude-reader-test--entry (type uuid parent time &rest fields)
-  "Return a transcript line of TYPE with UUID, PARENT, TIME (HH:MM:SS) and FIELDS."
+  "Return a transcript line of TYPE with UUID, PARENT, TIME and FIELDS.
+TIME is HH:MM:SS on 2026-01-01, or YYYY-MM-DDTHH:MM:SS for another day."
+  (setq time (or time "10:00:00"))
   (concat (json-serialize
            `((type . ,type) (uuid . ,uuid) (parentUuid . ,(or parent :null))
-             (timestamp . ,(format "2026-01-01T%s.000Z" (or time "10:00:00")))
+             (timestamp . ,(concat (unless (string-search "T" time) "2026-01-01T")
+                                   time ".000Z"))
              ,@fields))
           "\n"))
 
@@ -1282,6 +1285,21 @@ META is what its .meta.json has, and ENTRIES its messages."
       (should (equal (claude-reader-test--text) whole)))))
 
 ;;; Times
+
+(ert-deftest claude-reader-test-dates ()
+  "Prompts and the ends of turns show their dates."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "first" "2026-01-01T12:00:00")
+       (claude-reader-test--done "d1" "u1" "2026-01-03T12:00:00"))
+    ;; The days depend on the time zone.
+    (let ((time "[0-9]\\{2\\}:[0-9]\\{2\\}"))
+      (should (string-match-p
+               (format (concat "\\`❯ 2026-01-0[12] %1$s\n\nfirst\n\n"
+                               "✓ 2026-01-0[34] %1$s · 48h 0m\n\\'")
+                       time)
+               (claude-reader-test--text)))
+      (should (string-match-p (format "\\`01-0[12] %s first\\'" time)
+                              (caar (claude-reader--imenu-index)))))))
 
 (ert-deftest claude-reader-test-time-ignores-local-command ()
   "A command such as /theme starts no work, so the next prompt's time is its own."
