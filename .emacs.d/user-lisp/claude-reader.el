@@ -152,9 +152,9 @@ It is prompt, text, tool, event, done, interrupted or nil.")
 (defvar-local claude-reader--working nil
   "Non-nil from a prompt until the turn that ends its work.")
 (defvar-local claude-reader--prompts nil
-  "The prompts in the buffer, the last first, as (START TITLE CLOCK) lists.
-START is a marker, TITLE the start of the prompt's text, and CLOCK the
-HH:MM it was sent.")
+  "The prompts in the buffer, the last first, as (START TITLE TIME) lists.
+START is a marker, TITLE the start of the prompt's text, and TIME the Lisp
+time it was sent, or nil.")
 (defvar-local claude-reader--unfolded nil
   "What to keep open when the transcript is redrawn.
 These are the uuids of unfolded entries and the ids of tool calls.")
@@ -1429,12 +1429,13 @@ UUID is the transcript entry's.  Record the prompt in
 `claude-reader--prompts'."
   (let ((labels nil)
         (beg (point))
-        (clock (and time (format-time-string "%H:%M" (date-to-time time)))))
-    (when clock
+        (time (and time (date-to-time time))))
+    (when time
       ;; The mark Claude Code's TUI puts before the user's messages.
       ;; Hide this newline, not the next: in Emacs 31, C-p and scrolling up
       ;; stop at a rule that follows a hidden newline.
-      (insert "❯ " clock (propertize "\n" 'claude-reader-invisible t) "\n")
+      (insert "❯ " (format-time-string "%F %H:%M" time)
+              (propertize "\n" 'claude-reader-invisible t) "\n")
       (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done))
     (setq text (string-trim
                 (replace-regexp-in-string
@@ -1462,7 +1463,7 @@ UUID is the transcript entry's.  Record the prompt in
                        (string-join labels " ")
                      (string-clean-whitespace text))
                    claude-reader-toc-width nil nil "…")
-                  clock)
+                  time)
             claude-reader--prompts))))
 
 (defun claude-reader--end-plain-line (beg)
@@ -1632,7 +1633,7 @@ entry's."
                       (t "interrupted")))
          (growth (- claude-reader--context claude-reader--work-context)))
     (insert (format "%s %s · %s\n" (if (eq kind 'done) "✓" "✗")
-                    (format-time-string "%H:%M" end)
+                    (format-time-string "%F %H:%M" end)
                     (string-join
                      (delq nil (list label claude-reader--turn-model
                                      (when (and claude-reader--working (/= growth 0))
@@ -1765,8 +1766,10 @@ and marked with an arrow, so it does not pass for the prompt itself."
 
 (defun claude-reader--imenu-index ()
   "Return an imenu index with the user's prompts."
-  (mapcar (pcase-lambda (`(,pos ,title ,clock))
-            (cons (propertize (if clock (concat clock " " title) title)
+  (mapcar (pcase-lambda (`(,pos ,title ,time))
+            (cons (propertize (concat (when time
+                                        (format-time-string "%m-%d %H:%M " time))
+                                      title)
                               'face 'claude-reader-prompt)
                   pos))
           (reverse claude-reader--prompts)))
