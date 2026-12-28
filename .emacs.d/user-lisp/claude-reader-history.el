@@ -116,7 +116,6 @@ The titles are as `claude-reader--newer-title' returns them."
 (defun claude-reader-history--open (session)
   (claude-reader-open-transcript
    (plist-get session :file)
-   (plist-get session :title)
    (plist-get session :directory)))
 
 (defun claude-reader-history--session-line (session width)

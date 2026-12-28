@@ -1912,9 +1912,10 @@ without the branches left, and keep the windows where they are."
           (run-with-timer claude-reader-interval claude-reader-interval
                           #'claude-reader--tick))))
 
-(defun claude-reader--transcript-buffer (transcript title directory)
+(defun claude-reader--transcript-buffer (transcript directory)
   "Return a new reader buffer, without a terminal, of the file TRANSCRIPT."
-  (with-current-buffer (generate-new-buffer (claude-reader--buffer-name title))
+  ;; Its title comes with the entries, if it has one.
+  (with-current-buffer (generate-new-buffer (claude-reader--buffer-name "(untitled)"))
     (claude-reader-mode)
     (setq default-directory (if (file-directory-p directory)
                                 (file-name-as-directory directory)
@@ -1922,15 +1923,15 @@ without the branches left, and keep the windows where they are."
     (claude-reader--reset transcript)
     (current-buffer)))
 
-(defun claude-reader-open-transcript (transcript title directory)
-  "Show the session of the file TRANSCRIPT, which ran in DIRECTORY, as TITLE."
+(defun claude-reader-open-transcript (transcript directory)
+  "Show the session of the file TRANSCRIPT, which ran in DIRECTORY."
   (let ((terminal (claude-reader--session-terminal (file-name-base transcript))))
     (claude-reader--show
      (cond (terminal (claude-reader--buffer-for terminal))
            ;; Not a reader with a live terminal: it follows the terminal to
            ;; its next session.
            ((claude-reader--past-reader transcript))
-           (t (claude-reader--transcript-buffer transcript title directory))))))
+           (t (claude-reader--transcript-buffer transcript directory))))))
 
 (defun claude-reader-goto-message (uuid words)
   "Move to the first of WORDS in the message UUID, or else to its start.
