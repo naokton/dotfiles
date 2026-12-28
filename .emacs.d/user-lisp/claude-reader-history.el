@@ -89,9 +89,25 @@ The titles are as `claude-reader--newer-title' returns them."
            (puthash file (json-parse-buffer) directories)))))
     directories))
 
+(defun claude-reader-history--times ()
+  "Return a hash table from transcripts to the time of Claude's last message.
+A transcript's modification time can be later: Claude Code also writes to it
+when a session is only resumed and left.  So can the user's last entry, which
+may be a command such as /exit."
+  (let ((times (make-hash-table :test #'equal)))
+    (with-temp-buffer
+      (claude-reader-history--rg
+       nil "--only-matching" "--replace=$1"
+       "--regexp=\"type\":\"assistant\",.*\"timestamp\":\"([-0-9T:.]+Z)\"")
+      (claude-reader-history--each-line
+       (lambda (file)
+         (puthash file (buffer-substring-no-properties (point) (pos-eol)) times))))
+    times))
+
 (defun claude-reader-history--sessions ()
   "Return the sessions, newest first, as plists of :file :time :title :directory."
   (let ((titles (claude-reader-history--titles))
+        (times (claude-reader-history--times))
         (sessions nil))
     (maphash
      (lambda (file directory)
@@ -99,7 +115,9 @@ The titles are as `claude-reader--newer-title' returns them."
                    ;; Older versions kept the subagents' transcripts here too.
                    ((not (string-prefix-p "agent-" (file-name-nondirectory file)))))
          (push (list :file file
-                     :time (file-attribute-modification-time attributes)
+                     :time (if-let* ((time (gethash file times)))
+                               (date-to-time time)
+                             (file-attribute-modification-time attributes))
                      :title (or (cdr (gethash file titles))
                                 "(untitled)")
                      :directory directory)

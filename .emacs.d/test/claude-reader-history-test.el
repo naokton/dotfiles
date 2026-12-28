@@ -11,15 +11,15 @@
 (require 'claude-reader-history)
 
 (defmacro claude-reader-history-test--with-files (files &rest body)
-  "Evaluate BODY with the transcripts FILES, lists (NAME AGE LINE...).
-NAME is relative to the projects directory, and AGE in seconds."
+  "Evaluate BODY with the transcripts FILES, lists (NAME LINE...).
+NAME is relative to the projects directory."
   (declare (indent 1) (debug t))
   `(let* ((claude-reader-directory
            (file-name-as-directory (make-temp-file "claude-reader-history" t)))
           (claude-reader-history--shown (make-hash-table :test #'equal)))
      (unwind-protect
          (progn
-           (pcase-dolist (`(,name ,age . ,lines) ,files)
+           (pcase-dolist (`(,name . ,lines) ,files)
              (let ((file (expand-file-name (concat "projects/" name)
                                            claude-reader-directory))
                    (coding-system-for-write 'utf-8-unix))
@@ -28,8 +28,7 @@ NAME is relative to the projects directory, and AGE in seconds."
                  (dolist (line lines)
                    (insert (if (multibyte-string-p line)
                                line
-                             (decode-coding-string line 'utf-8)))))
-               (set-file-times file (time-subtract nil age))))
+                             (decode-coding-string line 'utf-8)))))))
            ,@body)
        (dolist (buf (claude-reader--buffers))
          (when (string-prefix-p claude-reader-directory
@@ -52,16 +51,21 @@ NAME is relative to the projects directory, and AGE in seconds."
            words)))
 
 (ert-deftest claude-reader-history-test-sessions ()
-  "Sessions are listed newest first, with a name before other titles."
+  "Sessions are listed by Claude's last message, with a name before other titles."
   (claude-reader-history-test--with-files
-      (list (list "-w-old/1.jsonl" 100
+      (list (list "-w-old/1.jsonl"
                   (claude-reader-history-test--directory "/w/old")
+                  (claude-reader-test--done "1" "a" "2026-01-01T10:00:00")
+                  (claude-reader-test--done "2" "1" "2026-01-02T10:00:00")
+                  ;; As when the session is only resumed and left.
+                  (claude-reader-test--command "3" "2" "/exit" "2026-01-04T10:00:00")
                   (claude-reader-history-test--line
                    '(type . "custom-title") '(customTitle . "名前"))
                   (claude-reader-history-test--line
                    '(type . "ai-title") '(aiTitle . "generated")))
-            (list "-w-new/2.jsonl" 10
+            (list "-w-new/2.jsonl"
                   (claude-reader-history-test--directory "/w/new")
+                  (claude-reader-test--done "1" "a" "2026-01-03T10:00:00")
                   (claude-reader-history-test--line
                    '(type . "last-prompt") '(lastPrompt . "one"))
                   (claude-reader-history-test--line
@@ -69,22 +73,25 @@ NAME is relative to the projects directory, and AGE in seconds."
                   ;; As after a rewind.
                   (claude-reader-history-test--line
                    '(type . "last-prompt") '(leafUuid . "0")))
-            (list "-w-new/agent-3.jsonl" 1
+            (list "-w-new/agent-3.jsonl"
                   (claude-reader-history-test--directory "/w/new"))
-            (list "-w-new/2/subagents/agent-4.jsonl" 1
+            (list "-w-new/2/subagents/agent-4.jsonl"
                   (claude-reader-history-test--directory "/w/new"))
-            (list "-w-new/5.jsonl" 1
+            (list "-w-new/5.jsonl"
                   (claude-reader-history-test--line '(type . "mode"))))
     (should (equal (mapcar (lambda (session)
                              (list (claude-reader-history--project session)
-                                   (plist-get session :title)))
+                                   (plist-get session :title)
+                                   (format-time-string
+                                    "%F %T" (plist-get session :time) t)))
                            (claude-reader-history--sessions))
-                   '(("new" "two lines") ("old" "名前"))))))
+                   '(("new" "two lines" "2026-01-03 10:00:00")
+                     ("old" "名前" "2026-01-02 10:00:00"))))))
 
 (ert-deftest claude-reader-history-test-search-messages-only ()
   "Only what the user and Claude wrote matches, with all the words."
   (claude-reader-history-test--with-files
-      (list (list "-w/1.jsonl" 1
+      (list (list "-w/1.jsonl"
                   (claude-reader-history-test--directory "/w/needle")
                   (claude-reader-history-test--line
                    '(type . "api-request-blob")
@@ -106,7 +113,7 @@ NAME is relative to the projects directory, and AGE in seconds."
 (ert-deftest claude-reader-history-test-search-skips-branches-left ()
   "A message left by editing a prompt is not found."
   (claude-reader-history-test--with-files
-      (list (list "-w/1.jsonl" 1
+      (list (list "-w/1.jsonl"
                   (claude-reader-history-test--directory "/w")
                   (claude-reader-test--prompt "1" "a" "first needle")
                   (claude-reader-test--reply "2" "1" "ok")
@@ -119,7 +126,7 @@ NAME is relative to the projects directory, and AGE in seconds."
 (ert-deftest claude-reader-history-test-nul-bytes ()
   "A transcript with NUL bytes, as after a crash, is listed and searched."
   (claude-reader-history-test--with-files
-      (list (list "-w/1.jsonl" 1
+      (list (list "-w/1.jsonl"
                   (claude-reader-history-test--directory "/w")
                   (claude-reader-test--prompt "1" "a" "one needle")
                   (concat (make-string 200 0) "\n")
@@ -131,10 +138,12 @@ NAME is relative to the projects directory, and AGE in seconds."
   "Matches follow the order of the files searched."
   (claude-reader-history-test--with-files
       (mapcar (lambda (i)
-                (list (format "-w/%02d.jsonl" i) i
+                (list (format "-w/%02d.jsonl" i)
                       (claude-reader-history-test--directory "/w")
                       (claude-reader-test--prompt "1" "a" (format "needle %d a" i))
-                      (claude-reader-test--reply "2" "1" (format "needle %d b" i))))
+                      (claude-reader-test--done
+                       "2" "1" (format "10:%02d:00" (- 59 i))
+                       `((type . "text") (text . ,(format "needle %d b" i))))))
               (number-sequence 1 12))
     (should (equal (claude-reader-history-test--texts "needle")
                    (mapcan (lambda (i) (list (format "needle %d a" i)
@@ -146,17 +155,19 @@ NAME is relative to the projects directory, and AGE in seconds."
   (claude-reader-history-test--with-files
       (append
        (mapcar (lambda (i)
-                 (list (format "-w/%d.jsonl" i) i
+                 (list (format "-w/%d.jsonl" i)
                        (claude-reader-history-test--directory "/w")
-                       (claude-reader-test--prompt "1" "a" "needle")))
-               '(100 200))
+                       (claude-reader-test--prompt "1" "a" "needle")
+                       (claude-reader-test--done "2" "1" (format "10:%02d:00" (- 59 i)))))
+               '(40 50))
        (mapcar (lambda (i)
-                 (list (format "-w/fork%d.jsonl" i) i
+                 (list (format "-w/fork%d.jsonl" i)
                        (claude-reader-history-test--directory "/w")
                        (claude-reader-history-test--line
                         '(type . "custom-title") '(customTitle . "btw: why?"))
                        (claude-reader-test--prompt "1" "a" "needle")
-                       (claude-reader-test--prompt (format "q%d" i) "1" "why needle?")))
+                       (claude-reader-test--prompt (format "q%d" i) "1" "why needle?")
+                       (claude-reader-test--done "2" "1" (format "10:%02d:00" (- 59 i)))))
                ;; More than are searched at a time.
                (number-sequence 1 21)))
     (let ((matches nil))
@@ -169,7 +180,7 @@ NAME is relative to the projects directory, and AGE in seconds."
                           (get-text-property 0 'consult--candidate match)))
                (push (list (file-name-base (plist-get session :file)) uuid) matches))))))
       (should (equal (nreverse matches)
-                     (append '(("100" "1") ("200" "1"))
+                     (append '(("40" "1") ("50" "1"))
                              (mapcar (lambda (i) (list (format "fork%d" i) (format "q%d" i)))
                                      (number-sequence 1 21))))))))
 
@@ -183,7 +194,7 @@ NAME is relative to the projects directory, and AGE in seconds."
 (ert-deftest claude-reader-history-test-open-and-go-to-message ()
   "A session opens without a terminal, at the message, and only once."
   (claude-reader-history-test--with-files
-      (list (list "-w/1.jsonl" 1
+      (list (list "-w/1.jsonl"
                   (claude-reader-history-test--directory temporary-file-directory)
                   (claude-reader-test--prompt "1" "a" "one needle")
                   (claude-reader-test--reply "2" "1" "text\n\nanother **needle**")
@@ -210,7 +221,7 @@ NAME is relative to the projects directory, and AGE in seconds."
 (ert-deftest claude-reader-history-test-go-to-message-in-wide-table ()
   "Point stays on a match in a table that is wrapped to fit the window."
   (claude-reader-history-test--with-files
-      (list (list "-w/1.jsonl" 1
+      (list (list "-w/1.jsonl"
                   (claude-reader-history-test--directory "/w")
                   (claude-reader-test--prompt "1" "a" "one")
                   (claude-reader-test--reply
@@ -230,7 +241,7 @@ NAME is relative to the projects directory, and AGE in seconds."
 (ert-deftest claude-reader-history-test-go-to-folded-message ()
   "Going to a match unfolds its prompt only if the fold hides the match."
   (claude-reader-history-test--with-files
-      (list (list "-w/1.jsonl" 1
+      (list (list "-w/1.jsonl"
                   (claude-reader-history-test--directory "/w")
                   (claude-reader-test--prompt
                    "1" "a" (mapconcat (lambda (i) (format "line%d." i))
@@ -251,7 +262,7 @@ NAME is relative to the projects directory, and AGE in seconds."
 (ert-deftest claude-reader-history-test-go-past-prompt-time ()
   "Going to a match does not stop at the time above the prompt."
   (claude-reader-history-test--with-files
-      (list (list "-w/1.jsonl" 1
+      (list (list "-w/1.jsonl"
                   (claude-reader-history-test--directory "/w")
                   (claude-reader-test--prompt "1" "a" "first 0 one")
                   (claude-reader-test--prompt "2" "1" "second 0 two")))
@@ -265,7 +276,7 @@ NAME is relative to the projects directory, and AGE in seconds."
 (ert-deftest claude-reader-history-test-subagents ()
   "Subagents' reports do not match, and do not stop the search."
   (claude-reader-history-test--with-files
-      (list (list "-w/1.jsonl" 1
+      (list (list "-w/1.jsonl"
                   (claude-reader-history-test--directory "/w")
                   (claude-reader-test--prompt "1" "a" "one needle")
                   (claude-reader-test--notified
@@ -280,10 +291,10 @@ NAME is relative to the projects directory, and AGE in seconds."
 (ert-deftest claude-reader-history-test-subagent-has-no-terminal ()
   "A subagent's conversation cannot be resumed."
   (claude-reader-history-test--with-files
-      (list (list "-w/1.jsonl" 1
+      (list (list "-w/1.jsonl"
                   (claude-reader-history-test--directory "/w")
                   (claude-reader-test--prompt "1" "a" "one"))
-            (list "-w/1/subagents/agent-x.jsonl" 1
+            (list "-w/1/subagents/agent-x.jsonl"
                   (claude-reader-test--prompt "1" "a" "do")))
     (save-window-excursion
       (claude-reader-history--open (car (claude-reader-history--sessions)))
@@ -294,7 +305,7 @@ NAME is relative to the projects directory, and AGE in seconds."
 (ert-deftest claude-reader-history-test-symlink ()
   "Sessions are found when Claude Code's directory is a symlink."
   (claude-reader-history-test--with-files
-      (list (list "-w/1.jsonl" 1
+      (list (list "-w/1.jsonl"
                   (claude-reader-history-test--directory "/w")
                   (claude-reader-test--prompt "1" "a" "needle")))
     (let ((link (make-temp-name (expand-file-name "claude-link" temporary-file-directory))))
@@ -322,7 +333,7 @@ NAME is relative to the projects directory, and AGE in seconds."
   "Evaluate BODY in the reader of a past session, 1, with a buffer TERMINAL."
   (declare (indent 0) (debug t))
   `(claude-reader-history-test--with-files
-       (list (list "-w/1.jsonl" 1
+       (list (list "-w/1.jsonl"
                    (claude-reader-history-test--directory "/w")
                    (claude-reader-test--prompt "1" "a" "one")))
      (let ((terminal (generate-new-buffer "terminal")))
