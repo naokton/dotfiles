@@ -196,8 +196,17 @@ In the first work, it is what Claude read to write the first reply.")
   "<remap> <backward-button>" #'claude-reader-previous-button)
 
 (defun claude-reader--markdown-p (node)
-  "Return non-nil unless NODE is in a tool or event line, which is plain text."
-  (not (get-text-property (treesit-node-start node) 'claude-reader-plain)))
+  "Return non-nil if the inline markup in NODE is to be parsed.
+It is not in tool and event lines, which are plain text, and table headers."
+  (let ((start (treesit-node-start node)))
+    (not (or (get-text-property start 'claude-reader-plain)
+             (get-text-property start 'claude-reader-table-header)))))
+
+(defun claude-reader--inline-range (node _offset)
+  "Return the range of the inline NODE, up to any table header in it."
+  (let ((beg (treesit-node-start node))
+        (end (treesit-node-end node)))
+    (cons beg (or (text-property-any beg end 'claude-reader-table-header t) end))))
 
 (defun claude-reader--fill-prefix (prefix)
   "Return PREFIX, the indent of wrapped lines, with the background of the line.
@@ -235,9 +244,11 @@ PREFIX is nil in a code block, where the line's own indent is used."
   (setq-local treesit-range-settings
               (append (treesit-range-rules
                        :embed 'markdown-inline :host 'markdown :local t
+                       :range-fn #'claude-reader--inline-range
                        '(((inline) @markdown-inline
                           (:pred? claude-reader--markdown-p @markdown-inline))))
                       (cdr treesit-range-settings)))
+  (font-lock-add-keywords nil '((claude-reader--fontify-table-headers)) 'append)
   ;; Redisplay evaluates it with the window selected, so point is the window's.
   (setq-local header-line-format '(:eval (claude-reader--header-line)))
   (setq-local imenu-create-index-function #'claude-reader--imenu-index)
@@ -678,6 +689,9 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
 ;; A table wider than the window has its cells wrapped: a row becomes
 ;; several, with a row of dashes between rows.  The table keeps its cells
 ;; in a text property, to be wrapped again when the width changes.
+;; Markdown allows a header only one line, so the parser takes all but the last
+;; line of a wrapped header for a paragraph, along with any text right above.
+;; So the inline parser skips headers, and font-lock gives them their faces.
 ;;
 ;; A CJK font's lines are often taller than the others, which would make the
 ;; rows uneven, so its characters are displayed smaller, as agent-shell does.
@@ -859,6 +873,14 @@ no-break space, displayed as padding too."
                        (funcall draw "|" "┼"))
             (funcall draw "|" "┤"))))
 
+(defun claude-reader--fontify-table-headers (limit)
+  "Put the header faces on the table headers from point to LIMIT, for font-lock."
+  (while-let ((beg (text-property-any (point) limit 'claude-reader-table-header t)))
+    (goto-char (next-single-property-change
+                beg 'claude-reader-table-header nil limit))
+    (put-text-property beg (point) 'face
+                       '(markdown-ts-table-header markdown-ts-table))))
+
 (defun claude-reader--format-table (rows &optional width)
   "Return the table ROWS aligned, and wrapped to WIDTH if non-nil."
   (let* ((aligns (mapcar (lambda (cell)
@@ -881,7 +903,8 @@ no-break space, displayed as padding too."
     (propertize
      (claude-reader--even-rows
       (string-join
-       (append (list (funcall format-row (car rows))
+       (append (list (propertize (funcall format-row (car rows))
+                                 'claude-reader-table-header t)
                      (claude-reader--header-rule widths aligns))
                (if (seq-some (lambda (row) (string-search "\n" row)) body)
                    (let ((rule (claude-reader--table-rule widths)))
