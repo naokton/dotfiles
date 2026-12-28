@@ -198,6 +198,32 @@ USAGE is an alist of the tokens."
                          "| x         | abcdefghi |\n"
                          "|           | jkl       |"))))
 
+(ert-deftest claude-reader-test-table-wrapped-by-displayed-width ()
+  "Cells are wrapped by the width that CJK characters are displayed in."
+  (cl-letf (((symbol-function 'claude-reader--text-size)
+             (lambda (text &optional scale)
+               (cond ((equal text "a") '(10 . 20))
+                     (scale '(15 . 20))
+                     (t '(20 . 25))))))
+    (let ((table (claude-reader--markdown-block
+                  "| a | b |\n|---|--:|\n| 日本語の文章です | x |" 19)))
+      (should (equal (substring-no-properties table)
+                     (concat "| a            |   b |\n"
+                             "| ------------ | --: |\n"
+                             "| 日本語の文章 |   x |\n"
+                             "| です         |     |")))
+      ;; The pipe after the first column, after 9 columns of text.
+      (dolist (line (split-string table "\n"))
+        (unless (string-match-p "--" line)
+          (should (equal (get-text-property (1- (string-search "|" line 1))
+                                            'claude-reader-display line)
+                         '(space :align-to 12))))))))
+
+(ert-deftest claude-reader-test-table-wrapped-after-period ()
+  "A line can end after a period with one space."
+  (should (equal (claude-reader--wrap-cell "One two. Three four" 10)
+                 '("One two." "Three four"))))
+
 (ert-deftest claude-reader-test-table-follows-width ()
   "Tables are wrapped again for a new width, and all else stays in place."
   (claude-reader-test--with-reader
