@@ -1635,8 +1635,8 @@ more columns, return nil."
       (set-fontset-font fontset target "Symbols Nerd Font Mono" nil 'prepend)))
 
   (add-to-list 'default-frame-alist '(font . "fontset-mydefault"))
-  (set-face-attribute 'fixed-pitch nil :font "fontset-mydefault")
-  ;; :family, not :font. With :font, the height is set to 12pt and does not follow the default face.
+  ;; :family, not :font. With :font, the height is set too and does not follow the default face.
+  (set-face-attribute 'fixed-pitch nil :family "JetBrains Mono" :fontset "fontset-mydefault")
   (set-face-attribute 'variable-pitch nil :family "Noto Sans JP" :fontset "fontset-myproportional")
   )
 
