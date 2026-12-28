@@ -33,9 +33,6 @@
 ;; .claude/statusline-command.sh of the dotfiles repository saves the current
 ;; model and effort and the context usage, for the mode line, and the rate limit
 ;; usage, for the header line, in ~/.cache/claude-reader/SESSION-ID.json.
-;;
-;; Its tests are in .emacs.d/test/claude-reader-test.el of the dotfiles
-;; repository, which says how to run them.
 
 ;;; Code:
 
@@ -159,7 +156,6 @@ HH:MM it was sent.")
   "The session's model, effort and context usage, for the mode line, or nil.")
 ;; The mode line keeps the text properties only of a risky variable.
 (put 'claude-reader--mode-line-info 'risky-local-variable t)
-;; It is nil, so shows nothing, outside a reader.
 (add-to-list 'mode-line-misc-info 'claude-reader--mode-line-info t)
 (defvar-local claude-reader--limits nil
   "The session's rate limit usage, for the header line, or nil.")
@@ -597,8 +593,6 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
          (origin (alist-get 'origin entry))
          (origin-kind (alist-get 'kind origin)))
     (pcase origin-kind
-      ;; A subagent's report or a background task's notification, which
-      ;; starts a turn as a prompt does.
       ("peer"
        (list (or (claude-reader--handback origin time nil)
                  (list 'event
@@ -626,7 +620,6 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
                                        (or (plist-get (cdr part) :text) ""))
                       (list 'interrupted :time time)
                     part))))
-         ;; A message the user sent while Claude was working.
          ("attachment"
           (when-let* ((part (claude-reader--queued-part
                              (alist-get 'attachment entry) time)))
@@ -856,7 +849,6 @@ no-break space, displayed as padding too."
       (string-join
        (append (list (funcall format-row (car rows))
                      (claude-reader--header-rule widths aligns))
-               ;; Set the rows apart when one of them is wrapped.
                (if (seq-some (lambda (row) (string-search "\n" row)) body)
                    (let ((rule (claude-reader--table-rule widths)))
                      (cdr (mapcan (lambda (row) (list rule row)) body)))
@@ -1145,7 +1137,7 @@ the reader, the narrowest counts."
                 (when-let* ((fold (get-char-property beg 'claude-reader-fold))
                             ((<= beg (overlay-start fold))))
                   (push fold folds))
-                ;; Keep the first character, a pipe, with the marks of its
+                ;; Keep the first character, a pipe, with the uuid of its
                 ;; part, and insert first, so that markers at END stay there.
                 (goto-char (1+ beg))
                 (insert (substring table 1))
@@ -1458,7 +1450,6 @@ UUID is the transcript entry's."
   "Insert the line that ends, at TIME, a turn of KIND, done or interrupted."
   (let* ((beg (point))
          (end (if time (date-to-time time) (current-time)))
-         ;; From the prompt that started the work.
          (duration (and claude-reader--working claude-reader--work-start
                         (claude-reader--format-duration
                          (float-time (time-subtract end claude-reader--work-start)))))
