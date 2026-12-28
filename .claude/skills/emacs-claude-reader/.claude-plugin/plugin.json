@@ -1,0 +1,1 @@
+{ "name": "emacs-claude-reader", "version": "0.1.0", "description": "Save the model, effort and usage of the session for claude-reader.el in Emacs" }

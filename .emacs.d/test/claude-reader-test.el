@@ -1289,7 +1289,7 @@ META is what its .meta.json has, and ENTRIES its messages."
     (should-not (claude-reader-test--shown-p "bad"))
     (should (claude-reader-test--shown-p "good"))))
 
-(ert-deftest claude-reader-test-status-line ()
+(ert-deftest claude-reader-test-status ()
   (let* ((claude-reader--status-directory (make-temp-file "claude-reader-test" t))
          (status (expand-file-name "id.json" claude-reader--status-directory))
          (now (floor (float-time))))
@@ -1300,17 +1300,17 @@ META is what its .meta.json has, and ENTRIES its messages."
           (claude-reader--update)
           (should (equal (claude-reader--header-line) " 1/1"))
           (write-region (json-serialize
-                         `((model . "Opus 5.6 high")
+                         `((model . "claude-opus-5-6")
+                           (effort . "high")
                            (context . 85)
                            (five_hour . ((used . 30) (resets_at . ,(+ now 16230))))
-                           (seven_day . ((used . 55) (resets_at . ,(+ now 277230))
-                                         (budget . 60)))))
+                           (seven_day . ((used . 55) (resets_at . ,(+ now 277230))))))
                         nil status nil 'silent)
           (claude-reader--update)
           (should (equal claude-reader--mode-line-info
                          "  Opus 5.6 high  85%"))
-          (should (string-suffix-p "30%% (4.5h)  55%%/60%% (3d5h)"
-                                   (claude-reader--header-line)))
+          (should (string-match-p "30%% (4.5h)  55%%/[0-9]+%% (3d5h)\\'"
+                                  (claude-reader--header-line)))
           ;; With images, the context usage also has a bar.
           (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
                     ((symbol-function 'image-type-available-p)
@@ -1321,14 +1321,11 @@ META is what its .meta.json has, and ENTRIES its messages."
                    claude-reader--mode-line-info))
           ;; A limit that was reset since it was saved is out of date.
           (write-region (json-serialize
-                         `((model . "Opus 5.6 high")
-                           (context . :null)
-                           (five_hour . ((used . 30) (resets_at . ,(- now 1))))
-                           (seven_day . ((used . :null) (resets_at . :null)
-                                         (budget . :null)))))
+                         `((model . "claude-opus-5-6")
+                           (five_hour . ((used . 30) (resets_at . ,(- now 1))))))
                         nil status nil 'silent)
           (claude-reader--update)
-          (should (equal claude-reader--mode-line-info "  Opus 5.6 high"))
+          (should (equal claude-reader--mode-line-info "  Opus 5.6"))
           (should (equal (claude-reader--header-line) " 1/1")))
       (delete-directory claude-reader--status-directory t))))
 
@@ -1350,9 +1347,21 @@ META is what its .meta.json has, and ENTRIES its messages."
                    (70 80 claude-reader-usage-high)
                    (76 80 claude-reader-usage-very-high)))
     (should (eq (get-text-property 0 'face (claude-reader--format-limit
-                                            `((used . ,used) (budget . ,budget))
-                                            #'ignore))
+                                            `((used . ,used)) #'ignore budget))
                 face))))
+
+(ert-deftest claude-reader-test-weekly-budget ()
+  "Each weekday adds 20%, and a weekend day has Monday's budget."
+  (let ((reset (lambda (day hour)
+                 (time-convert (encode-time (list 0 0 hour day 1 2027 nil -1 nil))
+                               'integer))))
+    ;; The window is from Wednesday, January 6 at 9:00 to the 13th.
+    (pcase-dolist (`(,day ,hour ,budget)
+                   '((6 9 20) (7 8 20) (7 9 40) (8 9 60) (9 9 80) (10 9 80)
+                     (11 9 80) (12 9 100) (13 8 100)))
+      (should (eql (claude-reader--weekly-budget (funcall reset 13 9)
+                                                 (funcall reset day hour))
+                   budget)))))
 
 (ert-deftest claude-reader-test-reader-name ()
   "Before the first message, a reader is named by its terminal's title."

@@ -113,7 +113,6 @@ weekly_budget() {
     IFS= read -r cache_create
     IFS= read -r cwd
     IFS= read -r cost_usd
-    IFS= read -r session_id
 } < <(
     jq -r <<<"$input" '
         def pct: if . then rint else . end;
@@ -124,35 +123,15 @@ weekly_budget() {
           .context_window.current_usage.cache_read_input_tokens,
           .context_window.current_usage.cache_creation_input_tokens,
           (.workspace.current_dir // .cwd),
-          .cost.total_cost_usd, .session_id
+          .cost.total_cost_usd
         ] | map(. // "") | .[]'
 )
 
 now=$(date +%s)
-budget=$(weekly_budget "$rl7_reset")
 
 # "Claude Opus 4.7 (1M context)" -> "Opus 4.7 (1M)"
 model="${model#Claude }"
 model="${model/ context/}"
-
-model_effort="${model}${effort:+${model:+ }$effort}"
-
-# ===== Save the model, effort and usage for claude-reader.el =====
-# No other file has a change made in the model picker until the next reply.
-
-if [ -n "$session_id" ] && [ -n "$model" ]; then
-    reader_dir="$HOME/.cache/claude-reader"
-    reader_file="$reader_dir/$session_id.json"
-    if [ ! -e "$reader_file" ]; then
-        mkdir -p "$reader_dir"
-        find "$reader_dir" -type f -mtime +30 -delete
-    fi
-    printf -v status '{"model":"%s","context":%s,"five_hour":{"used":%s,"resets_at":%s},"seven_day":{"used":%s,"resets_at":%s,"budget":%s}}' \
-        "$model_effort" "${ctx_pct:-null}" "${rl5:-null}" "${rl5_reset:-null}" \
-        "${rl7:-null}" "${rl7_reset:-null}" "${budget:-null}"
-    [ -e "$reader_file" ] && IFS= read -r saved < "$reader_file"
-    [ "$saved" = "$status" ] || printf '%s\n' "$status" > "$reader_file"
-fi
 
 # ===== Assemble =====
 out=""
@@ -175,7 +154,7 @@ elif [ -n "$cwd" ]; then
 fi
 
 # Model block — model + effort + agent + context%, grouped as one unit
-mblock="$model_effort"
+mblock="${model}${effort:+${model:+ }$effort}"
 [ -n "$agent" ]  && mblock+="${mblock:+ }agent:${agent}"
 if [ -n "$ctx_pct" ]; then
     ctx_color=$(ramp "$ctx_pct" "$cyan" "$orange" "$red")
@@ -185,7 +164,7 @@ fi
 
 # Rate limits — 5h window + 7d window, grouped as one unit
 rlblock=$(render_rl "$rl5" "$rl5_reset" fmt_hours)
-rl7_text=$(render_rl "$rl7" "$rl7_reset" fmt_days_hours "$budget")
+rl7_text=$(render_rl "$rl7" "$rl7_reset" fmt_days_hours "$(weekly_budget "$rl7_reset")")
 [ -n "$rl7_text" ] && rlblock+="${rlblock:+ }$rl7_text"
 [ -n "$rlblock" ] && add "$rlblock"
 

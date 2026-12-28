@@ -30,9 +30,10 @@
 ;; back sends it as a message of its own, and the tool result or task
 ;; notification of that subagent only points to the message.
 ;;
-;; .claude/statusline-command.sh of the dotfiles repository saves the current
-;; model and effort and the context usage, for the mode line, and the rate limit
-;; usage, for the header line, in ~/.cache/claude-reader/SESSION-ID.json.
+;; The emacs-claude-reader mod of Claude Code, in .claude/skills of the
+;; dotfiles repository, saves the current model and effort and the context
+;; usage, for the mode line, and the rate limit usage, for the header line, in
+;; ~/.cache/claude-reader/SESSION-ID.json.
 
 ;;; Code:
 
@@ -122,7 +123,7 @@ They are the time above a prompt and the line that ends a turn.")
   "Columns that count as one line of a prompt, whatever the window's width.")
 
 (defvar claude-reader--status-directory "~/.cache/claude-reader/"
-  "Where the status line command saves the model and usage of each session.")
+  "Where the emacs-claude-reader mod saves the model and usage of each session.")
 
 (defvar claude-reader--timer nil)
 
@@ -342,9 +343,7 @@ A title is (RANK . TEXT), and one of a lower rank does not replace TITLE."
               ;; Recorded for an API error.
               ((not (equal id "<synthetic>"))))
     ;; Claude Code before 2.1.212 did not record the effort.
-    (string-join (delq nil (list (claude-reader--model-name id)
-                                 (alist-get 'effort entry)))
-                 " ")))
+    (claude-reader--format-model id (alist-get 'effort entry))))
 
 (defun claude-reader--entry-context (entry)
   "Return (READ . TOTAL) if ENTRY is Claude's message, or nil.
@@ -356,6 +355,10 @@ system prompt included, and TOTAL counts what Claude wrote too."
       ;; It is 0 for an API error.
       (when (> read 0)
         (cons read (+ read (or .output_tokens 0)))))))
+
+(defun claude-reader--format-model (id effort)
+  "Return the name of the model ID followed by EFFORT, which can be nil."
+  (string-join (delq nil (list (claude-reader--model-name id) effort)) " "))
 
 (defun claude-reader--model-name (id)
   (if (string-match (rx bos "claude-" (group (+ (any "a-z")))
@@ -1650,21 +1653,32 @@ Either can be nil.  The usage has a bar where Emacs can show SVG images."
                  (concat (claude-reader--bar context face) " "))
                (propertize (format "%d%%" context) 'face face))))))
 
-(defun claude-reader--format-limit (limit format-left)
+(defun claude-reader--weekly-budget (resets-at now)
+  "Return the percentage of the 7d limit to use up to the end of today.
+RESETS-AT and NOW are in seconds.  This is `weekly_budget' in the status line
+command: 20% for each weekday, and a weekend day has Monday's budget."
+  (let ((weekday (decoded-time-weekday (decode-time resets-at)))
+        (today (+ 7 (floor (- now resets-at) 86400))))
+    (cl-loop for day below 7
+             for workday = (<= 1 (mod (+ weekday day) 7) 5)
+             when workday sum 20
+             until (and workday (>= day today)))))
+
+(defun claude-reader--format-limit (limit format-left &optional budget)
   "Return the header line's text of a rate LIMIT, or nil.
-LIMIT is an alist of the percentage used, resets_at and today's budget,
-any of which can be nil.  FORMAT-LEFT formats the seconds until the reset.
+LIMIT is an alist of the percentage used and resets_at, either of which can
+be nil.  FORMAT-LEFT formats the seconds until the reset.  BUDGET is today's.
 A limit that was reset since it was saved is left out, as out of date."
   (let-alist limit
     (let ((left (and .resets_at (- .resets_at (floor (float-time))))))
       (when (and .used (> (or left 1) 0))
         (propertize
          (concat (format "%d%%" .used)
-                 (when .budget (format "/%d%%" .budget))
+                 (when budget (format "/%d%%" budget))
                  (when left (format " (%s)" (funcall format-left left))))
          ;; With a budget, how much of today's 20% is used.
          'face (claude-reader--usage-face
-                (if .budget (* 5 (+ .used (- .budget) 20)) .used)))))))
+                (if budget (* 5 (+ .used (- budget) 20)) .used)))))))
 
 (defun claude-reader--format-limits (five-hour seven-day)
   "Return the header line's text of the FIVE-HOUR and SEVEN-DAY rate limits."
@@ -1673,16 +1687,20 @@ A limit that was reset since it was saved is left out, as out of date."
          (list (claude-reader--format-limit
                 five-hour (lambda (left) (format "%.1fh" (/ (/ left 360) 10.0))))
                (claude-reader--format-limit
-                seven-day (lambda (left) (format-seconds "%dd%hh" left)))))
+                seven-day (lambda (left) (format-seconds "%dd%hh" left))
+                (when-let* ((resets-at (alist-get 'resets_at seven-day)))
+                  (claude-reader--weekly-budget resets-at (float-time))))))
    "  "))
 
-(defun claude-reader--update-status-line ()
-  "Take the model and the usage that the status line command saved."
+(defun claude-reader--update-status ()
+  "Take the model and the usage that the emacs-claude-reader mod saved."
   (when-let* ((id claude-reader--session-id))
     (let-alist (claude-reader--read-json
                 (expand-file-name (concat id ".json")
                                   claude-reader--status-directory))
-      (let ((info (claude-reader--format-mode-line .model .context))
+      (let ((info (claude-reader--format-mode-line
+                   (when .model (claude-reader--format-model .model .effort))
+                   .context))
             (limits (claude-reader--format-limits .five_hour .seven_day)))
         (unless (and (equal-including-properties info claude-reader--mode-line-info)
                      (equal-including-properties limits claude-reader--limits))
@@ -1827,7 +1845,7 @@ relative to."
                         (claude-reader--terminal-title claude-reader--terminal))
                        t))
       (claude-reader--reset transcript)))
-  (claude-reader--update-status-line)
+  (claude-reader--update-status)
   (when-let* ((transcript claude-reader--transcript)
               (size (file-attribute-size (file-attributes transcript))))
     ;; A file shorter than what was read was rewritten: read it again.
