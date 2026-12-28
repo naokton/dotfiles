@@ -216,6 +216,11 @@ USAGE is an alist of the tokens."
                                             'claude-reader-display line)
                          '(space :align-to 12))))))))
 
+(ert-deftest claude-reader-test-table-wrapped-after-period ()
+  "A line can end after a period with one space."
+  (should (equal (claude-reader--wrap-cell "One two. Three four" 10)
+                 '("One two." "Three four"))))
+
 (ert-deftest claude-reader-test-table-follows-width ()
   "Tables are wrapped again for a new width, and all else stays in place."
   (claude-reader-test--with-reader

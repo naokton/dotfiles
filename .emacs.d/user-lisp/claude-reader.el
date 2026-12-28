@@ -804,6 +804,8 @@ Break it at spaces and between Japanese characters, or else in a word."
       (goto-char (point-min))
       ;; Not `fill-region', which counts a CJK character as two columns.
       (let ((kinsoku-limit 1)
+            ;; Else no line ends after a period with one space.
+            (sentence-end-double-space nil)
             (lines nil))
         (while (not (eobp))
           (let ((beg (point))
