@@ -386,12 +386,10 @@ this command instead of setting it globally."
   ;; Allow recursive command in minibuffers
   (enable-recursive-minibuffers . t)
   ;; (read-extended-command-predicate . nil)
-  :init
-  (vertico-mode)
-  )
+  :global-minor-mode t)
 
 (leaf savehist
-  :init (savehist-mode))
+  :global-minor-mode t)
 
 (leaf orderless
   :ensure t
@@ -521,8 +519,7 @@ QUERY is a plist for `consult--buffer-query'.  It ignores
   :bind
   (minibuffer-local-map
    ("M-A" . marginalia-cycle))
-  :init
-  (marginalia-mode)
+  :global-minor-mode t
   :config
   (defun my/marginalia-buffer-path (buffer root)
     "Return BUFFER's file or directory, relative to project ROOT when non-nil."
@@ -550,8 +547,7 @@ QUERY is a plist for `consult--buffer-query'.  It ignores
   (corfu-auto-delay . 0.1)
   (corfu-auto-prefix . 1)
   (corfu-cycle . t)
-  :init
-  (global-corfu-mode))
+  :global-minor-mode global-corfu-mode)
 
 (leaf kind-icon
   ;; Add icon to corfu
@@ -991,8 +987,7 @@ ref: URL `https://github.com/emacs-lsp/lsp-ui/issues/681'"
                        "\\.cache$"
                        "~/Documents/org/journal/.+$"
                        ))
-  :config
-  (recentf-mode 1))
+  :global-minor-mode t)
 
 (leaf projectile
   :ensure t
@@ -1118,8 +1113,7 @@ ARGS are those of `agent-shell-incoming-notification-functions'."
 
 (leaf repeat
   :doc "built-in mode"
-  :config
-  (repeat-mode +1))
+  :global-minor-mode t)
 
 (leaf origami
   :ensure t lsp-origami
@@ -1156,8 +1150,7 @@ ARGS are those of `agent-shell-incoming-notification-functions'."
   (rainbow-x-colors . nil))
 
 (leaf elec-pair
-  :config
-  (electric-pair-mode 1))
+  :global-minor-mode electric-pair-mode)
 
 (leaf symbol-overlay
   :ensure t
