@@ -73,11 +73,12 @@
    `(message . ((content . [((type . "tool_use") (name . "Bash")
                              (input . ((description . ,description))))])))))
 
-(defun claude-reader-test--done (uuid parent time &optional block)
-  "Return Claude's message that ends a turn at TIME, with BLOCK or an empty text."
+(defun claude-reader-test--done (uuid parent time &optional block usage)
+  "Return Claude's message that ends a turn at TIME, with BLOCK or an empty text.
+USAGE is an alist of the tokens."
   (claude-reader-test--entry
    "assistant" uuid parent time
-   `(message . ((stop_reason . "end_turn")
+   `(message . ((stop_reason . "end_turn") (usage . ,(or usage :null))
                 (content . [,(or block '((type . "text") (text . "")))])))))
 
 ;;; Helpers
@@ -1259,6 +1260,26 @@ META is what its .meta.json has, and ENTRIES its messages."
     (should (claude-reader-test--shown-p " · 6s · Haiku 4.5\n"))
     (should (claude-reader-test--shown-p " · interrupted after 7s\n"))
     (should (equal (claude-reader-test--ends) '("5s" "6s" "interrupted after 7s")))))
+
+(ert-deftest claude-reader-test-context-growth ()
+  "A turn's end shows how much longer the turn made the conversation."
+  (let ((done (lambda (uuid parent read written)
+                (claude-reader-test--done
+                 uuid parent nil nil
+                 `((input_tokens . 2) (cache_read_input_tokens . ,(- read 2))
+                   (output_tokens . ,written))))))
+    (claude-reader-test--with-reader
+        ((claude-reader-test--prompt "u1" nil "one")
+         ;; The system prompt, read before the first reply, does not count.
+         (funcall done "a1" "u1" 58000 4000)
+         (claude-reader-test--prompt "u2" "a1" "two")
+         (funcall done "a2" "u2" 65000 2000)
+         (claude-reader-test--prompt "u3" "a2" "compacted")
+         (funcall done "a3" "u3" 30000 1000)
+         (claude-reader-test--prompt "u4" "a3" "no reply")
+         (claude-reader-test--prompt "u5" "u4" "[Request interrupted by user]"))
+      (dolist (end '("0s · +4k" "0s · +5k" "0s · -36k" "interrupted after 0s"))
+        (should (claude-reader-test--shown-p (concat " · " end "\n")))))))
 
 (ert-deftest claude-reader-test-malformed-model ()
   (claude-reader-test--with-reader

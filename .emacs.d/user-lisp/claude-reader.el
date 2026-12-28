@@ -172,6 +172,11 @@ HH:MM it was sent.")
   "The session's rate limit usage, for the header line, or nil.")
 (defvar-local claude-reader--turn-model nil
   "The model and effort of the last reply in this turn, or nil before one.")
+(defvar-local claude-reader--context 0
+  "The tokens of the conversation up to the last reply, or 0 before one.")
+(defvar-local claude-reader--work-context 0
+  "What `claude-reader--context' was when the last work started.
+In the first work, it is what Claude read to write the first reply.")
 (defvar-local claude-reader--last-uuid nil
   "The uuid of the last transcript entry read.")
 (defvar-local claude-reader--agent-id nil
@@ -351,6 +356,17 @@ A title is (RANK . TEXT), and one of a lower rank does not replace TITLE."
     (string-join (delq nil (list (claude-reader--model-name id)
                                  (alist-get 'effort entry)))
                  " ")))
+
+(defun claude-reader--entry-context (entry)
+  "Return (READ . TOTAL) if ENTRY is Claude's message, or nil.
+READ is the tokens of the conversation that Claude read to write it, the
+system prompt included, and TOTAL counts what Claude wrote too."
+  (let-alist (alist-get 'usage (alist-get 'message entry))
+    (let ((read (+ (or .input_tokens 0) (or .cache_read_input_tokens 0)
+                   (or .cache_creation_input_tokens 0))))
+      ;; It is 0 for an API error.
+      (when (> read 0)
+        (cons read (+ read (or .output_tokens 0)))))))
 
 (defun claude-reader--model-name (id)
   (if (string-match (rx bos "claude-" (group (+ (any "a-z")))
@@ -1467,11 +1483,15 @@ the prompt."
                          (float-time (time-subtract end claude-reader--work-start)))))
          (label (cond ((eq kind 'done) (or duration "done"))
                       (duration (concat "interrupted after " duration))
-                      (t "interrupted"))))
+                      (t "interrupted")))
+         (growth (- claude-reader--context claude-reader--work-context)))
     (insert (format "%s %s · %s\n" (if (eq kind 'done) "✓" "✗")
                     (format-time-string "%H:%M" end)
-                    (string-join (delq nil (list label claude-reader--turn-model))
-                                 " · ")))
+                    (string-join
+                     (delq nil (list label claude-reader--turn-model
+                                     (when (and claude-reader--working (/= growth 0))
+                                       (format "%+dk" (round growth 1000)))))
+                     " · ")))
     (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
     (put-text-property beg (1+ beg) 'claude-reader-done label)
     (setq claude-reader--working nil)))
@@ -1505,6 +1525,7 @@ KIND and ROLE are the part's.  Going on removes the line of the last end."
    (t
     (setq claude-reader--work-start (and time (date-to-time time))
           claude-reader--turn-model nil
+          claude-reader--work-context claude-reader--context
           claude-reader--working t))))
 
 (cl-defun claude-reader--insert-part (uuid kind &key text images time role report
@@ -1551,6 +1572,12 @@ next read starts after it."
             (setq claude-reader--turn-model
                   (or (claude-reader--entry-model entry)
                       claude-reader--turn-model))
+            (pcase-let ((`(,read . ,total) (claude-reader--entry-context entry)))
+              (when read
+                (setq claude-reader--context total)
+                ;; The first reply read little more than the system prompt.
+                (when (zerop claude-reader--work-context)
+                  (setq claude-reader--work-context read))))
             (dolist (part (claude-reader--entry-parts entry))
               (when (or claude-reader-show-tools (not (eq (car part) 'tool)))
                 (apply #'claude-reader--insert-part (alist-get 'uuid entry) part))))
@@ -1778,6 +1805,8 @@ A limit that was reset since it was saved is left out, as out of date."
         claude-reader--working nil
         claude-reader--prompts nil
         claude-reader--turn-model nil
+        claude-reader--context 0
+        claude-reader--work-context 0
         claude-reader--last-uuid nil)
   (when claude-reader--agent-id
     (setq default-directory
