@@ -1065,7 +1065,6 @@ ARGS are those of `agent-shell-incoming-notification-functions'."
             #'my/agent-shell-show-sent-image))
 
 (leaf which-key
-  :ensure t
   :hook
   (after-init-hook . which-key-mode)
   :config
