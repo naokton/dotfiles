@@ -1372,7 +1372,7 @@ META is what its .meta.json has, and ENTRIES its messages."
     (should (equal (claude-reader-test--ends) '("5s" "6s" "interrupted after 7s")))))
 
 (ert-deftest claude-reader-test-context-growth ()
-  "A turn's end shows how much longer the turn made the conversation."
+  "A turn's end shows what the turn added to the conversation, and the total."
   (let ((done (lambda (uuid parent read written)
                 (claude-reader-test--done
                  uuid parent nil nil
@@ -1388,7 +1388,8 @@ META is what its .meta.json has, and ENTRIES its messages."
          (funcall done "a3" "u3" 30000 1000)
          (claude-reader-test--prompt "u4" "a3" "no reply")
          (claude-reader-test--prompt "u5" "u4" "[Request interrupted by user]"))
-      (dolist (end '("0s · +340" "0s · +8.7k" "0s · -36k" "interrupted after 0s"))
+      (dolist (end '("0s · +340 (58k)" "0s · +8.7k (67k)" "0s · -36k (31k)"
+                     "interrupted after 0s"))
         (should (claude-reader-test--shown-p (concat " · " end "\n")))))))
 
 (ert-deftest claude-reader-test-malformed-model ()

@@ -1636,9 +1636,12 @@ entry's."
                     (string-join
                      (delq nil (list label claude-reader--turn-model
                                      (when (and claude-reader--working (/= growth 0))
-                                       (concat (if (> growth 0) "+" "-")
+                                       (format "%s%s (%s)"
+                                               (if (> growth 0) "+" "-")
                                                (file-size-human-readable
-                                                (abs growth) 'si)))))
+                                                (abs growth) 'si)
+                                               (file-size-human-readable
+                                                claude-reader--context 'si)))))
                      " · ")))
     (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
     (put-text-property beg (1+ beg) 'claude-reader-done label)
