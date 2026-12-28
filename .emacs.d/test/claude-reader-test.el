@@ -245,6 +245,28 @@ USAGE is an alist of the tokens."
       (should (> rows 4))
       (should (= headers 1)))))
 
+(ert-deftest claude-reader-test-table-header-wrapped ()
+  "Every line of a wrapped header looks like a header, even right below text."
+  (claude-reader-test--with-reader ()
+    (setq claude-reader--width 24)
+    (claude-reader-test--add
+     (claude-reader-test--reply
+      "a1" nil "above *\n| a | one* **two** `three` [four] five six |\n|-|-|\n| x | y |"))
+    (let ((beg (claude-reader-test--find "| a"))
+          (end (claude-reader-test--find "\n| --")))
+      (should (> (count-lines beg end) 2))
+      (dolist (pos (number-sequence beg (1- end)))
+        (should (equal (get-text-property pos 'face)
+                       '(markdown-ts-table-header markdown-ts-table)))
+        (should-not (get-text-property pos 'invisible))
+        (should-not (button-at pos))
+        (when (eq (char-after pos) ?|)
+          (should (equal (get-char-property pos 'display) "│")))))
+    (should-not (get-text-property (claude-reader-test--find "*") 'invisible))
+    (should-not (memq 'markdown-ts-table-header
+                      (ensure-list (get-text-property
+                                    (claude-reader-test--find "| x") 'face))))))
+
 (ert-deftest claude-reader-test-table-with-empty-row ()
   "An empty row does not end the table."
   (claude-reader-test--with-reader
