@@ -119,6 +119,9 @@ They are the time above a prompt and the line that ends a turn.")
 (defface claude-reader-fold '((t :inherit shadow :height 0.9 :weight normal))
   "Face for the buttons on a long prompt or a subagent's report.")
 
+(defface claude-reader-opened '((t :background "#eaf1fb" :extend t))
+  "Face for a subagent's report, to set it apart from Claude's own text.")
+
 (defconst claude-reader--prompt-columns 80
   "Columns that count as one line of a prompt, whatever the window's width.")
 
@@ -192,6 +195,26 @@ In the first work, it is what Claude read to write the first reply.")
   "Return non-nil unless NODE is in a tool or event line, which is plain text."
   (not (get-text-property (treesit-node-start node) 'claude-reader-plain)))
 
+(defun claude-reader--fill-prefix (prefix)
+  "Return PREFIX, the indent of wrapped lines, with the background of the line.
+PREFIX is nil in a code block, where the line's own indent is used."
+  (let ((prefix (or prefix (and (looking-at adaptive-fill-regexp)
+                                (match-string 0))))
+        (face (cond ((get-char-property (point) 'claude-reader-agent)
+                     'claude-reader-opened)
+                    ((get-char-property (point) 'markdown-ts-code-block)
+                     'markdown-ts-code-block-markup-hidden))))
+    (when (and prefix face)
+      (add-face-text-property 0 (length prefix) face t prefix))
+    prefix))
+
+(define-advice markdown-ts--fontify-code-block (:after (node &rest _) claude-reader)
+  "Put the background of code blocks below that of a subagent's report."
+  (when-let* (((derived-mode-p 'claude-reader-mode))
+              (ov (cdr (get-char-property-and-overlay
+                        (treesit-node-start node) 'markdown-ts-code-block))))
+    (overlay-put ov 'priority -2)))
+
 (define-derived-mode claude-reader-mode markdown-ts-view-mode "Claude Reader"
   "Major mode for reading a Claude Code session's messages."
   ;; The text is generated; undo would only keep copies of it.
@@ -214,6 +237,9 @@ In the first work, it is what Claude read to write the first reply.")
   ;; Redisplay evaluates it with the window selected, so point is the window's.
   (setq-local header-line-format '(:eval (claude-reader--header-line)))
   (setq-local imenu-create-index-function #'claude-reader--imenu-index)
+  ;; Outermost, as a mode hook may set the prefix's face.
+  (add-function :filter-return (local 'adaptive-fill-function)
+                #'claude-reader--fill-prefix '((depth . -100)))
   ;; After `center-margin-mode', which sets the margins there.
   (add-hook 'window-size-change-functions #'claude-reader--wrap-tables 90 t))
 
@@ -1207,6 +1233,8 @@ known yet when the first prompts are inserted."
                  (if folded (overlay-get fold 'claude-reader-label) "▾ Show less"))
     (setq claude-reader--unfolded (delete uuid claude-reader--unfolded))
     (unless folded
+      ;; `visual-wrap-prefix-mode' finds no indent for a list in hidden text.
+      (jit-lock-refontify (overlay-start fold) (overlay-end fold))
       (push uuid claude-reader--unfolded))))
 
 (defun claude-reader--make-fold (start end button label uuid)
@@ -1434,9 +1462,14 @@ UUID is the transcript entry's."
       ;; The fold hides the line's newline too.
       (let ((start (1- (point))))
         (insert "\n")
-        (let ((default-directory (claude-reader--agent-directory id)))
-          (claude-reader--insert-markdown reply))
-        (claude-reader--insert-fold-button-below)
+        (let ((text (point))
+              (default-directory (claude-reader--agent-directory id)))
+          (claude-reader--insert-markdown reply)
+          (let ((ov (make-overlay
+                     text (overlay-start (claude-reader--insert-fold-button-below)))))
+            (overlay-put ov 'face 'claude-reader-opened)
+            ;; Above the code blocks, and below the region.
+            (overlay-put ov 'priority -1)))
         (let ((end (point)))
           (insert "\n")
           (claude-reader--set-fold-part

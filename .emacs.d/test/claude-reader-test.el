@@ -844,6 +844,28 @@ META is what its .meta.json has, and ENTRIES its messages."
           (should-not (invisible-p (point)))
           (should (equal (length (claude-reader--imenu-index)) 1)))))))
 
+(ert-deftest claude-reader-test-wrapped-line-indent ()
+  "Wrapped lines have the indent and the background of their report or code block."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--agent-result
+        "r1" "u1" "x1" "Found:\n\n- one two\n\n```\n  three\n```")
+       (claude-reader-test--reply "a1" "r1" "```\n  four\n```"))
+    (visual-wrap-prefix-mode 1)
+    ;; As redisplay does, also for text that is still folded.
+    (jit-lock-fontify-now (point-min) (point-max))
+    (goto-char (claude-reader-test--find "Agent"))
+    (claude-reader-toggle-fold)
+    (jit-lock-fontify-now (point-min) (point-max))
+    (should (eq (get-char-property (claude-reader-test--find "three") 'face)
+                'claude-reader-opened))
+    (pcase-dolist (`(,text . ,face) '(("one two" . claude-reader-opened)
+                                      ("three" . claude-reader-opened)
+                                      ("four" . markdown-ts-code-block-markup-hidden)))
+      (let ((prefix (get-text-property (claude-reader-test--find text) 'wrap-prefix)))
+        (should (equal prefix "  "))
+        (should (memq face (ensure-list (get-text-property 0 'face prefix))))))))
+
 (ert-deftest claude-reader-test-report-is-unescaped ()
   "A report shows the characters that its notification escapes."
   (claude-reader-test--with-reader
