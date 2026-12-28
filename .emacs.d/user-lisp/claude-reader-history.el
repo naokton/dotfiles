@@ -31,7 +31,7 @@
 (defvar claude-reader-history--shown nil
   "During a search, a hash table from transcripts to those of shown uuids.")
 
-;;; Sessions
+;;; Ripgrep
 
 (defun claude-reader-history--root ()
   (expand-file-name "projects/" claude-reader-directory))
@@ -59,6 +59,8 @@
                            (buffer-substring-no-properties (pos-bol) (1- (point)))
                            (claude-reader-history--root))))
       (goto-char next))))
+
+;;; Sessions
 
 (defun claude-reader-history--titles ()
   "Return a hash table from transcripts to titles.
@@ -187,6 +189,15 @@ The titles are as `claude-reader--newer-title' returns them."
             (replace-regexp-in-string
              regexp (lambda (word) (propertize word 'face 'match)) line t t))))
 
+(defun claude-reader-history--group (candidate transform)
+  (if transform
+      candidate
+    (let ((session (car (get-text-property 0 'consult--candidate candidate))))
+      (format "%s  %s  %s"
+              (claude-reader-history--time session)
+              (claude-reader-history--project session)
+              (plist-get session :title)))))
+
 (defun claude-reader-history--btw-p (session)
   (string-prefix-p claude-reader--btw-prefix (plist-get session :title)))
 
@@ -272,15 +283,6 @@ A message matches if it has all the words typed.  Tool output is not searched."
       (claude-reader-history--open session)
       (unless (claude-reader-goto-message uuid words)
         (message "This message is no longer in the session")))))
-
-(defun claude-reader-history--group (candidate transform)
-  (if transform
-      candidate
-    (let ((session (car (get-text-property 0 'consult--candidate candidate))))
-      (format "%s  %s  %s"
-              (claude-reader-history--time session)
-              (claude-reader-history--project session)
-              (plist-get session :title)))))
 
 (provide 'claude-reader-history)
 ;;; claude-reader-history.el ends here
