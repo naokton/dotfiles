@@ -811,6 +811,29 @@ current prompt draft with emacsclient."
   ;; terminal in variable pitch, in the terminal's window.
   :commands claude-reader-toggle claude-reader-terminal-session-id
   :config
+  (doom-modeline-def-segment claude-reader-title
+    "The conversation's title, cut to leave room for the rest of the mode line."
+    (let* ((title (string-replace
+                   "Claude reader: " ""
+                   ;; The buffer always counts as modified.
+                   (let ((doom-modeline-highlight-modified-buffer-name nil))
+                     (doom-modeline-segment--buffer-info-simple))))
+           (right (format-mode-line (nth 2 (doom-modeline-format--claude-reader))
+                                    'mode-line))
+           (room (- (window-pixel-width)
+                    ;; The spaces are for the bar on the left.
+                    (string-pixel-width (concat right "   ")))))
+      ;; Not `truncate-string-pixelwise', which resets the window's vscroll.
+      (truncate-string-to-width
+       title
+       ;; With less than the ellipsis needs, it would not cut at all.
+       (max 3 (/ (* (string-width title) room) (string-pixel-width title)))
+       nil nil "…*")))
+  ;; No line number or percentage: the header line tells which prompt is shown.
+  (doom-modeline-def-modeline 'claude-reader
+    '(bar window-state zoom-state matches claude-reader-title selection-info)
+    '(misc-info major-mode process))
+  (add-to-list 'doom-modeline-mode-alist '(claude-reader-mode . claude-reader))
   (defun my/claude-reader-compose ()
     "Compose a prompt for this reader's session below the reader."
     (interactive)
