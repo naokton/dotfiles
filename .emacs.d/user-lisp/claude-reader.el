@@ -395,11 +395,6 @@ A limit that was reset since it was saved is left out, as out of date."
   (json-parse-buffer :object-type 'alist :array-type 'list
                      :null-object nil :false-object nil))
 
-(defun claude-reader--other-thread-p (entry)
-  "Return non-nil if ENTRY is a subagent's, in a session's transcript."
-  (and (alist-get 'isSidechain entry)
-       (not claude-reader--agent-id)))
-
 (defun claude-reader--read-entries (file offset size)
   "Return (ENTRIES . NEW-OFFSET) for the lines of FILE from byte OFFSET to SIZE.
 ENTRIES are the complete lines parsed as JSON, without malformed ones.
@@ -532,7 +527,7 @@ The message came at TIME, and ROLE is as `claude-reader--entry-parts' says."
   (when-let* (((alist-get 'handback origin))
               (id (alist-get 'from origin)))
     (list 'event
-          :text (claude-reader--finished id (alist-get 'name origin))
+          :name (alist-get 'name origin)
           :time time
           :role role
           ;; Without the report, the conversation can still be opened.
@@ -549,16 +544,16 @@ Return nil for one whose report came as a message."
                     (claude-reader--unescape
                      (substring text (+ beg (length open)) end)))))
          (id (funcall field "task-id"))
+         (summary (funcall field "summary"))
          (reply (string-trim (or (funcall field "result") ""))))
     (unless (claude-reader--handed-back-p reply)
       (list 'event
-            :text (or (funcall field "summary") "Background task update")
+            :text (or summary "Background task update")
             :time time
             ;; A subagent that failed may have no reply, and a background
             ;; command has an id too.
             :report (when (and id (or (not (string-empty-p reply))
-                                      (file-exists-p
-                                       (claude-reader--agent-file id ".jsonl"))))
+                                      (string-prefix-p "Agent \"" (or summary ""))))
                       (cons id reply))))))
 
 (defun claude-reader--agent-result (result time)
@@ -571,7 +566,7 @@ Return nil for one whose report came as a message."
                                  (alist-get 'content result) "\n")))
               ((not (claude-reader--handed-back-p reply))))
     (list 'event
-          :text (claude-reader--finished id (alist-get 'agentType result))
+          :name (alist-get 'agentType result)
           :time time
           :role 'result
           :report (cons id reply))))
@@ -609,8 +604,7 @@ Return nil if ATTACHMENT is not one, or one that is not shown."
       ((equal (alist-get 'name block) "SubagentHandback")
        (when-let* ((report (alist-get 'message (alist-get 'input block))))
          (list 'text :text (string-trim report))))
-      (claude-reader-show-tools
-       (list 'tool :text (claude-reader--tool-summary block)))))))
+      (t (list 'tool :block block))))))
 
 (defun claude-reader--turn-end-p (entry)
   "Return non-nil if ENTRY, Claude's message, ends a turn.
@@ -628,12 +622,13 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
   pasted images, :time and :role.  ROLE is command as
   `claude-reader--prompt' says, queued for one sent while Claude was
   working, or nil.
-- text and tool, Claude's reply and the summary of a tool call: :text.
+- text, Claude's reply: :text.
+- tool, a tool call: :block.
 - event, a subagent's report or a background task's notification: :text,
-  :time, :role and :report.  REPORT is (AGENT-ID . REPLY) or nil.  ROLE is
-  result for a report that starts no turn: one that Claude waited for, or
-  one handed back while it worked.  Any other event starts a turn, as a
-  prompt does.
+  or nil for a subagent that finished, :name, that subagent's, :time, :role
+  and :report.  REPORT is (AGENT-ID . REPLY) or nil.  ROLE is result for a
+  report that starts no turn: one that Claude waited for, or one handed
+  back while it worked.  Any other event starts a turn, as a prompt does.
 - done, a turn's end, and interrupted, one by the user: :time."
   (let* ((content (alist-get 'content (alist-get 'message entry)))
          (time (alist-get 'timestamp entry))
@@ -652,8 +647,7 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
        (when-let* ((event (claude-reader--notification
                            (if (stringp content) content "") time)))
          (list event)))
-      ((guard (or (claude-reader--other-thread-p entry)
-                  (alist-get 'isMeta entry)
+      ((guard (or (alist-get 'isMeta entry)
                   (alist-get 'isCompactSummary entry))))
       (_
        (pcase (alist-get 'type entry)
@@ -664,10 +658,10 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
                                  content time
                                  (or (equal origin-kind "human")
                                      ;; Claude's prompt to the subagent.
-                                     (and claude-reader--agent-id
+                                     (and (alist-get 'isSidechain entry)
                                           (null (alist-get 'parentUuid entry))))))))
             (list (if (string-prefix-p "[Request interrupted by user"
-                                       (plist-get (cdr part) :text))
+                                       (or (plist-get (cdr part) :text) ""))
                       (list 'interrupted :time time)
                     part))))
          ;; A message the user sent while Claude was working.
@@ -1642,7 +1636,8 @@ KIND and ROLE are the part's.  Going on removes the line of the last end."
           claude-reader--turn-model nil
           claude-reader--working t))))
 
-(cl-defun claude-reader--insert-part (uuid kind &key text images time role report)
+(cl-defun claude-reader--insert-part (uuid kind &key text images time role report
+                                         block name)
   "Insert a part of KIND, of the transcript entry UUID, at the end of the buffer.
 The rest is as `claude-reader--entry-parts' says."
   (claude-reader--start-work kind role time)
@@ -1658,8 +1653,10 @@ The rest is as `claude-reader--entry-parts' says."
          (insert "\n")))
   (let ((beg (point)))
     (pcase kind
-      ((or 'tool 'event)
-       (insert (if (eq kind 'tool) "- " "↳ ") text)
+      ('tool (insert "- " (claude-reader--tool-summary block))
+             (claude-reader--end-plain-line beg))
+      ('event
+       (insert "↳ " (or text (claude-reader--finished (car report) name)))
        (if report
            (claude-reader--insert-report beg report uuid)
          (claude-reader--end-plain-line beg)))
@@ -1676,20 +1673,15 @@ The rest is as `claude-reader--entry-parts' says."
 ;; edits a prompt or rewinds, the new prompt's parent is an earlier
 ;; entry, and the entries after that one stay in the file, left.
 
-(defun claude-reader--entry-uuid (entry)
-  "Return the uuid of transcript ENTRY, or nil if it is not in the main thread."
-  (and (not (claude-reader--other-thread-p entry))
-       (alist-get 'uuid entry)))
-
 (defun claude-reader--branch-parents (entries last)
   "Return (PARENTS . LAST) for ENTRIES, which follow the entry whose uuid is LAST.
 PARENTS has, for each entry, the parent it starts a branch from, root
 for a new first prompt, which has no parent, or nil; and the LAST
-returned is the uuid of the last entry in the main thread.
+returned is the uuid of the last entry.
 A prompt starts a branch when its parent is not the last entry.  The
 results of parallel tool calls do not: each follows its own call."
   (cons (mapcar (lambda (entry)
-                  (when-let* ((uuid (claude-reader--entry-uuid entry)))
+                  (when-let* ((uuid (alist-get 'uuid entry)))
                     (let ((parent (alist-get 'parentUuid entry)))
                       (prog1 (and last (not (equal parent last))
                                   (equal (alist-get 'type entry) "user")
@@ -1734,7 +1726,8 @@ next read starts after it."
                   (or (claude-reader--entry-model entry)
                       claude-reader--turn-model))
             (dolist (part (claude-reader--entry-parts entry))
-              (apply #'claude-reader--insert-part (alist-get 'uuid entry) part)))
+              (when (or claude-reader-show-tools (not (eq (car part) 'tool)))
+                (apply #'claude-reader--insert-part (alist-get 'uuid entry) part))))
         (error
          (claude-reader--truncate (min end (point-max)))
          (message "claude-reader: skipped a transcript entry: %S" err))))))

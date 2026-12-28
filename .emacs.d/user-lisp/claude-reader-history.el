@@ -143,10 +143,8 @@ The titles are as `claude-reader--newer-title' returns them."
 
 (defun claude-reader-history--message (entry)
   "Return the part for a message of the user or Claude in ENTRY, or nil."
-  ;; The tools' summaries are slow to make, and not searched.
-  (let ((claude-reader-show-tools nil))
-    (seq-find (lambda (part) (memq (car part) '(prompt text)))
-              (claude-reader--entry-parts entry))))
+  (seq-find (lambda (part) (memq (car part) '(prompt text)))
+            (claude-reader--entry-parts entry)))
 
 (defun claude-reader-history--search-files (files words)
   "Return the messages in FILES with all of WORDS, as (FILE UUID KIND TEXT)."
@@ -162,8 +160,6 @@ The titles are as `claude-reader--newer-title' returns them."
                                       1 -1)))
       (claude-reader-history--each-line
        (lambda (file)
-         ;; A subagent's report is looked up next to it.
-         (setq claude-reader--transcript file)
          (unless (or (looking-at-p "{\"type\":\"api-request")
                      (save-excursion (search-forward "\"tool_use_id\":" (pos-eol) t)))
            (when-let* ((entry (ignore-errors (claude-reader--parse-entry)))

@@ -1087,11 +1087,8 @@ META is what its .meta.json has, and ENTRIES its messages."
          (claude-reader-test--tool "s2" "s1" "Say hi")
          (claude-reader-test--reply "s4" "s2" "final"))
       (claude-reader-test--add
-       (claude-reader-test--agent-result "r1" "u1" "x1" "final")
-       (claude-reader-test--sidechain
-        (claude-reader-test--reply "s9" "r1" "not of this thread")))
+       (claude-reader-test--agent-result "r1" "u1" "x1" "final"))
       (should (claude-reader-test--shown-p "Agent \"Look at files\" finished"))
-      (should-not (claude-reader-test--shown-p "not of this thread"))
       (goto-char (point-min))
       (should-error (claude-reader-open-agent) :type 'user-error)
       (claude-reader-test--add
