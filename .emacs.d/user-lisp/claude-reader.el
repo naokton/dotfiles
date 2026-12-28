@@ -38,6 +38,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'json)
 (require 'kinsoku)
 (require 'markdown-ts-mode)
 (require 'seq)
@@ -64,7 +65,8 @@
   :type 'directory)
 
 (defcustom claude-reader-show-tools t
-  "When non-nil, show a one-line summary of each tool call."
+  "When non-nil, show a one-line summary of each tool call.
+Its input and output can be opened below it."
   :type 'boolean)
 
 (defcustom claude-reader-image-max-width 600
@@ -117,10 +119,11 @@ They are the time above a prompt and the line that ends a turn.")
   "Face for the images the user pasted; its box draws their border.")
 
 (defface claude-reader-fold '((t :inherit shadow :height 0.9 :weight normal))
-  "Face for the buttons on a long prompt or a subagent's report.")
+  "Face for the buttons on a long prompt, a report or a tool call.")
 
 (defface claude-reader-opened '((t :background "#eaf1fb" :extend t))
-  "Face for a subagent's report, to set it apart from Claude's own text.")
+  "Face for what can be opened, to set it apart from Claude's own text.
+That is a subagent's report, or the input and output of a tool call.")
 
 (defconst claude-reader--prompt-columns 80
   "Columns that count as one line of a prompt, whatever the window's width.")
@@ -153,7 +156,8 @@ It is prompt, text, tool, event, done, interrupted or nil.")
 START is a marker, TITLE the start of the prompt's text, and CLOCK the
 HH:MM it was sent.")
 (defvar-local claude-reader--unfolded nil
-  "The uuids of the entries to keep unfolded when the transcript is redrawn.")
+  "What to keep open when the transcript is redrawn.
+These are the uuids of unfolded entries and the ids of tool calls.")
 (defvar-local claude-reader--width nil
   "The width in columns that tables are fitted in, or nil before one is known.")
 (defvar-local claude-reader--mode-line-info nil
@@ -200,7 +204,7 @@ In the first work, it is what Claude read to write the first reply.")
 PREFIX is nil in a code block, where the line's own indent is used."
   (let ((prefix (or prefix (and (looking-at adaptive-fill-regexp)
                                 (match-string 0))))
-        (face (cond ((get-char-property (point) 'claude-reader-agent)
+        (face (cond ((get-char-property (point) 'claude-reader-opened)
                      'claude-reader-opened)
                     ((get-char-property (point) 'markdown-ts-code-block)
                      'markdown-ts-code-block-markup-hidden))))
@@ -209,7 +213,7 @@ PREFIX is nil in a code block, where the line's own indent is used."
     prefix))
 
 (define-advice markdown-ts--fontify-code-block (:after (node &rest _) claude-reader)
-  "Put the background of code blocks below that of a subagent's report."
+  "Put the background of code blocks below that of `claude-reader--mark-opened'."
   (when-let* (((derived-mode-p 'claude-reader-mode))
               (ov (cdr (get-char-property-and-overlay
                         (treesit-node-start node) 'markdown-ts-code-block))))
@@ -321,6 +325,7 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
 
 (defun claude-reader--read-entries (file offset size)
   "Return (ENTRIES . NEW-OFFSET) for the lines of FILE from byte OFFSET to SIZE.
+SIZE is nil for all of them.
 ENTRIES are the complete lines parsed as JSON, without malformed ones.
 A partly written last line is left for the next read."
   (with-temp-buffer
@@ -1180,7 +1185,8 @@ the reader, the narrowest counts."
 ;;; Folding
 
 ;; Folding changes no text, only an overlay's `invisible' property, so all
-;; positions stay.
+;; positions stay.  Tool calls are not folded: their input and output, which
+;; are often long and seldom read, are only inserted when they are opened.
 
 (defvar-keymap claude-reader-fold-button-map
   :parent button-map
@@ -1230,7 +1236,7 @@ known yet when the first prompts are inserted."
   (let ((uuid (overlay-get fold 'claude-reader-fold-uuid)))
     (overlay-put fold 'invisible folded)
     (overlay-put (overlay-get fold 'claude-reader-button) 'display
-                 (if folded (overlay-get fold 'claude-reader-label) "▾ Show less"))
+                 (and folded (overlay-get fold 'claude-reader-label)))
     (setq claude-reader--unfolded (delete uuid claude-reader--unfolded))
     (unless folded
       ;; `visual-wrap-prefix-mode' finds no indent for a list in hidden text.
@@ -1239,7 +1245,7 @@ known yet when the first prompts are inserted."
 
 (defun claude-reader--make-fold (start end button label uuid)
   "Return a new fold of the transcript entry UUID from START to END.
-Its BUTTON shows LABEL while it is folded."
+Its BUTTON shows LABEL, if non-nil, while it is folded."
   (let ((fold (make-overlay start end)))
     (overlay-put fold 'claude-reader-button button)
     (overlay-put fold 'claude-reader-label label)
@@ -1256,17 +1262,18 @@ Its BUTTON shows LABEL while it is folded."
     (overlay-put part 'claude-reader-fold fold)
     (overlay-put fold 'claude-reader-part part)))
 
-(defun claude-reader--insert-fold-button ()
+(defun claude-reader--insert-fold-button (&optional text)
+  "Insert a button that opens or closes the message or tool call it is in.
+It is TEXT in the look of the text around it, or \"Show less\"."
   (claude-reader--insert-button
-   "…"
+   (or text "↑ Show less")
    (lambda (button)
-     (claude-reader--toggle-fold
-      (get-char-property (overlay-start button) 'claude-reader-fold)))
-   "Fold or unfold this message"
+     (claude-reader--toggle-at (overlay-start button)))
+   "Open or close this"
    ;; TAB from a link would get stuck here.
    'skip t
    'keymap claude-reader-fold-button-map
-   'display "▾ Show less"))
+   'face (unless text 'claude-reader-fold)))
 
 (defun claude-reader--insert-fold-button-below ()
   ;; Do not show the empty line that keeps the button out of the last block.
@@ -1283,7 +1290,7 @@ Its BUTTON shows LABEL while it is folded."
             (button (claude-reader--insert-fold-button-below)))
         (insert "\n")
         (let ((fold (claude-reader--make-fold
-                     start end button (format "▸ %d more lines" hidden) uuid)))
+                     start end button (format "↓ %d more lines" hidden) uuid)))
           (overlay-put fold 'claude-reader-text (copy-marker text))
           fold)))))
 
@@ -1295,6 +1302,15 @@ Its BUTTON shows LABEL while it is folded."
                    (overlay-get ov 'invisible)))
             (overlays-at pos)))
 
+(defun claude-reader--start-windows-at (pos start end)
+  "Show POS at the top of the windows that start in the text from START to END.
+That text is being closed."
+  (dolist (win (get-buffer-window-list nil nil t))
+    (when (and (<= start (window-start win) end)
+               ;; A window at the end follows new messages.
+               (/= (window-point win) (point-max)))
+      (set-window-start win pos))))
+
 (defun claude-reader--toggle-fold (fold)
   (let ((folded (not (overlay-get fold 'invisible)))
         (start (overlay-start fold))
@@ -1302,23 +1318,27 @@ Its BUTTON shows LABEL while it is folded."
         (button (overlay-get fold 'claude-reader-button)))
     (claude-reader--set-fold fold folded)
     (if folded
-        (let ((part (overlay-start (overlay-get fold 'claude-reader-part))))
+        (progn
           (when (<= start (point) end)
             (goto-char (overlay-start button)))
-          (dolist (win (get-buffer-window-list nil nil t))
-            (when (and (<= start (window-start win) end)
-                       ;; A window at the end follows new messages.
-                       (/= (window-point win) (point-max)))
-              (set-window-start win part))))
+          (claude-reader--start-windows-at
+           (overlay-start (overlay-get fold 'claude-reader-part)) start end))
       ;; Redisplay would scroll down to a point below the text.
       (when (<= start (point))
         (goto-char start)))))
 
+(defun claude-reader--toggle-at (pos)
+  "Open or close the message or tool call at POS; return nil if there is none."
+  (let ((fold (get-char-property pos 'claude-reader-fold))
+        (call (cdr (get-char-property-and-overlay pos 'claude-reader-call))))
+    (cond (fold (claude-reader--toggle-fold fold) t)
+          (call (claude-reader--toggle-call call) t))))
+
 (defun claude-reader-toggle-fold ()
-  "Fold or unfold the message at point, or else cycle the heading there."
+  "Fold or unfold the message at point, or open or close the tool call there.
+Elsewhere, cycle the heading at point."
   (interactive)
-  (if-let* ((fold (get-char-property (point) 'claude-reader-fold)))
-      (claude-reader--toggle-fold fold)
+  (unless (claude-reader--toggle-at (point))
     (markdown-ts-outline-cycle)))
 
 ;;; Images
@@ -1425,7 +1445,16 @@ UUID is the transcript entry's.  Record the prompt in
 (defun claude-reader--end-plain-line (beg)
   (put-text-property beg (point) 'claude-reader-plain t)
   (insert "\n")
-  (overlay-put (make-overlay beg (point)) 'face 'claude-reader-tool))
+  ;; The tool call on the line above opens at BEG, outside the overlay.
+  (overlay-put (make-overlay beg (point) nil t) 'face 'claude-reader-tool))
+
+(defun claude-reader--mark-opened (beg end)
+  "Set the text from BEG to END apart from Claude's own."
+  (let ((ov (make-overlay beg end)))
+    (overlay-put ov 'claude-reader-opened t)
+    (overlay-put ov 'face 'claude-reader-opened)
+    ;; Above the code blocks, and below the region.
+    (overlay-put ov 'priority -1)))
 
 (defun claude-reader--tool-summary (block)
   "Return a one-line summary of the tool_use BLOCK."
@@ -1440,18 +1469,106 @@ UUID is the transcript entry's.  Record the prompt in
               (concat ": " (truncate-string-to-width
                             (string-clean-whitespace detail) 100 nil nil "…"))))))
 
+(defun claude-reader--insert-tool (block)
+  "Insert the line of the tool_use BLOCK, a button that opens the call."
+  (let* ((beg (point))
+         (summary (claude-reader--tool-summary block))
+         ;; A URL is a link of its own.
+         (url (string-match-p "https?://" summary)))
+    (insert "- ")
+    (claude-reader--insert-fold-button (substring summary 0 url))
+    (when url
+      (insert (substring summary url)))
+    (claude-reader--end-plain-line beg)
+    (let ((call (make-overlay beg (point) nil t)))
+      (overlay-put call 'claude-reader-call block)
+      (when (member (alist-get 'id block) claude-reader--unfolded)
+        (claude-reader--toggle-call call)))))
+
+(defun claude-reader--insert-verbatim (label text)
+  "Insert the line LABEL, and TEXT below it as a code block."
+  (let ((beg (point))
+        (fence "```"))
+    (insert label)
+    (claude-reader--end-plain-line beg)
+    (while (string-search fence text)
+      (setq fence (concat fence "`")))
+    (claude-reader--insert-markdown (concat fence "\n" text "\n" fence))))
+
+(defun claude-reader--tool-result (id)
+  "Return the tool_result block for the tool call ID, or nil if there is none yet."
+  (seq-some (lambda (entry)
+              (let ((content (alist-get 'content (alist-get 'message entry))))
+                (and (listp content)
+                     (seq-find (lambda (block)
+                                 (equal (alist-get 'tool_use_id block) id))
+                               content))))
+            (car (claude-reader--read-entries claude-reader--transcript 0 nil))))
+
+(defun claude-reader--insert-call (block)
+  "Insert the input of the tool_use BLOCK, and its output if there is one yet."
+  ;; Read the result first: an error must not leave the input behind.
+  (let* ((result (claude-reader--tool-result (alist-get 'id block)))
+         (content (alist-get 'content result))
+         ;; Without false, null and empty values, which are all parsed as nil.
+         (input (seq-filter #'cdr (alist-get 'input block))))
+    (when input
+      (claude-reader--insert-verbatim
+       "Input"
+       (mapconcat (pcase-lambda (`(,key . ,value))
+                    (let ((value (if (stringp value) value (json-encode value))))
+                      (format (if (string-search "\n" value) "%s:\n%s" "%s: %s")
+                              key value)))
+                  input "\n")))
+    (when content
+      (claude-reader--insert-verbatim
+       (if (alist-get 'is_error result) "Error" "Output")
+       (if (stringp content)
+           content
+         (mapconcat (lambda (part)
+                      (or (alist-get 'text part)
+                          (format "[%s]" (alist-get 'type part))))
+                    content "\n"))))))
+
+(defun claude-reader--toggle-call (call)
+  "Insert the input and output below the line of the overlay CALL, or delete them.
+CALL covers them while they are shown."
+  (let* ((inhibit-read-only t)
+         (beg (overlay-start call))
+         (end (overlay-end call))
+         (start (save-excursion (goto-char beg) (pos-bol 2)))
+         (block (overlay-get call 'claude-reader-call))
+         (id (alist-get 'id block)))
+    (setq claude-reader--unfolded (delete id claude-reader--unfolded))
+    (if (< start end)
+        (progn
+          (when (and (<= start (point)) (< (point) end))
+            (goto-char beg))
+          (claude-reader--start-windows-at beg start (1- end))
+          (remove-overlays start end)
+          (delete-region start end))
+      (save-excursion
+        (goto-char start)
+        (claude-reader--insert-call block)
+        (claude-reader--mark-opened start (point))
+        (claude-reader--insert-fold-button)
+        (insert "\n")
+        (move-overlay call beg (point))
+        (push id claude-reader--unfolded)))))
+
 (defun claude-reader--finished (id type)
   "Return the line that says the subagent ID, of TYPE, finished."
   (format "Agent \"%s\" finished"
           (or (claude-reader--agent-info id 'description) type)))
 
-(defun claude-reader--insert-report (part report uuid)
-  "Insert the buttons of the event line from PART to point, and REPORT below it.
-UUID is the transcript entry's."
+(defun claude-reader--insert-report (part line report uuid)
+  "Insert the rest of the event line that starts at PART, and REPORT below it.
+LINE is its text, a button that opens the report.  UUID is the transcript
+entry's."
   (pcase-let* ((`(,id . ,reply) report)
                (button (unless (string-empty-p reply)
-                         (insert " · ")
-                         (claude-reader--insert-fold-button))))
+                         (claude-reader--insert-fold-button line))))
+    (unless button (insert line))
     (insert " · ")
     (claude-reader--insert-button "Open conversation"
                                   (lambda (_button)
@@ -1461,19 +1578,17 @@ UUID is the transcript entry's."
     (when button
       ;; The fold hides the line's newline too.
       (let ((start (1- (point))))
-        (insert "\n")
+        ;; An empty line, not shown, ends the line's paragraph.
+        (insert (propertize "\n" 'claude-reader-invisible t))
         (let ((text (point))
               (default-directory (claude-reader--agent-directory id)))
           (claude-reader--insert-markdown reply)
-          (let ((ov (make-overlay
-                     text (overlay-start (claude-reader--insert-fold-button-below)))))
-            (overlay-put ov 'face 'claude-reader-opened)
-            ;; Above the code blocks, and below the region.
-            (overlay-put ov 'priority -1)))
+          (claude-reader--mark-opened
+           text (overlay-start (claude-reader--insert-fold-button-below))))
         (let ((end (point)))
           (insert "\n")
           (claude-reader--set-fold-part
-           (claude-reader--make-fold start end button "▸ Show reply" uuid)
+           (claude-reader--make-fold start end button nil uuid)
            part))))
     (overlay-put (make-overlay part (point)) 'claude-reader-agent id)))
 
@@ -1547,13 +1662,14 @@ The rest is as `claude-reader--entry-parts' says."
          (insert "\n")))
   (let ((beg (point)))
     (pcase kind
-      ('tool (insert "- " (claude-reader--tool-summary block))
-             (claude-reader--end-plain-line beg))
+      ('tool (claude-reader--insert-tool block))
       ('event
-       (insert "↳ " (or text (claude-reader--finished (car report) name)))
-       (if report
-           (claude-reader--insert-report beg report uuid)
-         (claude-reader--end-plain-line beg)))
+       (insert "↳ ")
+       (let ((line (or text (claude-reader--finished (car report) name))))
+         (if report
+             (claude-reader--insert-report beg line report uuid)
+           (insert line)
+           (claude-reader--end-plain-line beg))))
       ((or 'done 'interrupted) (claude-reader--insert-end kind time))
       ('prompt (claude-reader--insert-prompt text images time uuid))
       (_ (claude-reader--insert-markdown text)

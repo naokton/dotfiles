@@ -66,12 +66,24 @@
    `(message . ((model . ,(or model :null))
                 (content . [((type . "text") (text . ,text))])))))
 
-(defun claude-reader-test--tool (uuid parent description)
-  "Return a Bash tool call with DESCRIPTION."
+(defun claude-reader-test--call (uuid parent id input)
+  "Return the Bash tool call ID with INPUT, an alist."
   (claude-reader-test--entry
    "assistant" uuid parent nil
-   `(message . ((content . [((type . "tool_use") (name . "Bash")
-                             (input . ((description . ,description))))])))))
+   `(message . ((content . [((type . "tool_use") (id . ,id) (name . "Bash")
+                             (input . ,input))])))))
+
+(defun claude-reader-test--result (uuid parent id content &optional error)
+  "Return the result CONTENT of the tool call ID, an ERROR or not."
+  (claude-reader-test--entry
+   "user" uuid parent nil
+   `(message . ((content . [((type . "tool_result") (tool_use_id . ,id)
+                             (is_error . ,(if error t :false))
+                             (content . ,content))])))))
+
+(defun claude-reader-test--tool (uuid parent description)
+  "Return a Bash tool call with DESCRIPTION."
+  (claude-reader-test--call uuid parent uuid `((description . ,description))))
 
 (defun claude-reader-test--done (uuid parent time &optional block usage)
   "Return Claude's message that ends a turn at TIME, with BLOCK or an empty text.
@@ -469,6 +481,59 @@ USAGE is an alist of the tokens."
             (should-not (get-text-property (+ pos i) prop))))))
     (should (claude-reader-test--bold-p "gg"))))
 
+(ert-deftest claude-reader-test-call-opens ()
+  "A tool call's input and output open below its line, and close again."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--call "a1" nil "t1" '((description . "One") (command . "ls\npwd")))
+       (claude-reader-test--call "a2" "a1" "t2" '((command . "two") (timeout . 5) (all . :false)))
+       ;; An open code block, which must not run on through the later text.
+       (claude-reader-test--result "u1" "a2" "t1" "**x**\n```\n- y")
+       (claude-reader-test--result "u2" "u1" "t2" [((type . "text") (text . "no"))] t)
+       (claude-reader-test--reply "a3" "u2" "reply **gg**"))
+    (let ((closed (claude-reader-test--text)))
+      (should (string-search "- Bash: One\n- Bash: two\n\nreply" closed))
+      (goto-char (claude-reader-test--find "One"))
+      (execute-kbd-macro (kbd "TAB"))
+      (font-lock-ensure)
+      (should (claude-reader-test--shown-p
+               (concat "- Bash: One\nInput\n```\ndescription: One\ncommand:\nls\npwd\n```\n"
+                       "Output\n````\n**x**\n```\n- y\n````\n↑ Show less\n- Bash: two\n\nreply")))
+      (should-not (claude-reader-test--bold-p "x**"))
+      (should (claude-reader-test--bold-p "gg"))
+      ;; The line below keeps its look, and its call.
+      (should (eq (get-char-property (claude-reader-test--find "pwd") 'face)
+                  'claude-reader-opened))
+      (should (eq (get-char-property (- (claude-reader-test--find "Bash: two") 2) 'face)
+                  'claude-reader-tool))
+      (push-button (claude-reader-test--find "Bash: two"))
+      (should (claude-reader-test--shown-p
+               "- Bash: two\nInput\n```\ncommand: two\ntimeout: 5\n```\nError\n```\nno\n```\n↑ Show less\n\nreply"))
+      ;; A redraw keeps the calls open.
+      (let ((opened (claude-reader-test--text)))
+        (claude-reader-refresh)
+        (should (equal (claude-reader-test--text) opened)))
+      ;; "Show less" closes it.
+      (push-button (- (claude-reader-test--find "\n\nreply") 1))
+      (goto-char (claude-reader-test--find "pwd"))
+      (execute-kbd-macro (kbd "TAB"))
+      (should (looking-at-p "- Bash: One"))
+      (should (equal (claude-reader-test--text) closed)))))
+
+(ert-deftest claude-reader-test-call-opens-while-running ()
+  "What comes after an opened call is not part of it."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--call "a1" nil "t1" '((command . "one"))))
+    (push-button (claude-reader-test--find "Bash: one"))
+    (claude-reader-test--add
+     (claude-reader-test--result "u1" "a1" "t1" "done")
+     (claude-reader-test--call "a2" "u1" "t2" '((command . "two"))))
+    (should-not (get-char-property (claude-reader-test--find "Bash: two")
+                                   'claude-reader-opened))
+    (push-button (claude-reader-test--find "Bash: one"))
+    (should (equal (claude-reader-test--text) "- Bash: one\n- Bash: two\n"))
+    (push-button (claude-reader-test--find "Bash: one"))
+    (should (claude-reader-test--shown-p "Output\n```\ndone\n```\n↑ Show less\n- Bash: two"))))
+
 (ert-deftest claude-reader-test-bare-links ()
   "Bare URLs open in the browser, with their exact address; mail stays mail."
   (claude-reader-test--with-reader
@@ -534,10 +599,10 @@ USAGE is an alist of the tokens."
        (claude-reader-test--reply "a1" "u1" "reply"))
     (let ((text (claude-reader-test--text))
           (folded (claude-reader-test--visible)))
-      (should (string-search "\nline 10\n▸ 20 more lines\n\nreply" folded))
+      (should (string-search "\nline 10\n↓ 20 more lines\n\nreply" folded))
       (goto-char (claude-reader-test--find "line 3"))
       (claude-reader-toggle-fold)
-      (should (string-search "\nline 30\n▾ Show less\n\nreply"
+      (should (string-search "\nline 30\n↑ Show less\n\nreply"
                              (claude-reader-test--visible)))
       (goto-char (claude-reader-test--find "line 20"))
       (claude-reader-toggle-fold)
@@ -553,7 +618,7 @@ USAGE is an alist of the tokens."
 (ert-deftest claude-reader-test-long-line-folds ()
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil (make-string 1000 ?あ)))
-    (should (string-search (concat "\n" (make-string 400 ?あ) "\n▸ 15 more lines\n")
+    (should (string-search (concat "\n" (make-string 400 ?あ) "\n↓ 15 more lines\n")
                            (claude-reader-test--visible)))))
 
 (ert-deftest claude-reader-test-short-prompt-does-not-fold ()
@@ -576,8 +641,8 @@ USAGE is an alist of the tokens."
     (claude-reader-test--add
      (claude-reader-test--prompt "u3" "a1" (claude-reader-test--lines 50) "10:02:00"))
     (dotimes (_ 2)
-      (should (string-search "\nline 30\n▾ Show less" (claude-reader-test--visible)))
-      (should (string-search "\n▸ 40 more lines" (claude-reader-test--visible)))
+      (should (string-search "\nline 30\n↑ Show less" (claude-reader-test--visible)))
+      (should (string-search "\n↓ 40 more lines" (claude-reader-test--visible)))
       (claude-reader-refresh))))
 
 (ert-deftest claude-reader-test-fold-shows-prompt-start ()
@@ -609,7 +674,7 @@ USAGE is an alist of the tokens."
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 60)))
     (let ((window (selected-window))
-          (button (claude-reader-test--find "…")))
+          (button (claude-reader-test--find "↑ Show less")))
       (goto-char (point-max))
       (select-window (split-window))
       (switch-to-buffer (get-buffer-create "*scratch*"))
@@ -624,14 +689,14 @@ USAGE is an alist of the tokens."
     (goto-char (point-min))
     (execute-kbd-macro (kbd "C-s l i n e SPC 2 5 RET"))
     (should (looking-back "line 25" (pos-bol)))
-    (should (string-search "▾ Show less" (claude-reader-test--visible)))))
+    (should (string-search "↑ Show less" (claude-reader-test--visible)))))
 
 (ert-deftest claude-reader-test-tab-folds ()
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 30))
        (claude-reader-test--reply "a1" "u1" "https://a.example/"))
     (dolist (keys '("TAB" "C-e TAB"))
-      (dolist (string '("❯" "line 10" "…"))
+      (dolist (string '("❯" "line 10" "↑ Show less"))
         (ert-info ((format "%s on %s" keys string))
           (goto-char (claude-reader-test--find string))
           (execute-kbd-macro (kbd keys))
@@ -751,7 +816,7 @@ USAGE is an alist of the tokens."
           (font-lock-ensure)
           (let ((lines (split-string (claude-reader-test--visible) "\n")))
             (if hidden
-                (should (equal (nth 11 lines) (format "▸ %d more lines" hidden)))
+                (should (equal (nth 11 lines) (format "↓ %d more lines" hidden)))
               (should-not (seq-some (lambda (line) (string-search "more lines" line))
                                     lines)))))))))
 
@@ -763,9 +828,9 @@ USAGE is an alist of the tokens."
           ((claude-reader-test--prompt
             "u1" nil (concat (claude-reader-test--lines 20) "\n\n" end)))
         (let ((paragraph (treesit-parent-until
-                          (treesit-node-at (claude-reader-test--find "…") 'markdown)
+                          (treesit-node-at (claude-reader-test--find "↑ Show less") 'markdown)
                           "\\`paragraph\\'")))
-          (should (equal (string-trim (treesit-node-text paragraph t)) "…")))))))
+          (should (equal (string-trim (treesit-node-text paragraph t)) "↑ Show less")))))))
 
 ;;; Subagents
 
@@ -821,17 +886,18 @@ META is what its .meta.json has, and ENTRIES its messages."
           ((claude-reader-test--prompt "u1" nil "Go") entry
            (claude-reader-test--reply "a1" "u2" "Thanks"))
         (let ((folded (claude-reader-test--visible)))
-          (should (string-search "\n↳ Agent \"Look\" finished · ▸ Show reply · Open conversation\n\nThanks"
+          (should (string-search "\n↳ Agent \"Look\" finished · Open conversation\n\nThanks"
                                  folded))
           (goto-char (claude-reader-test--find "Agent"))
           (execute-kbd-macro (kbd "TAB"))
-          (should (string-search "Result\n\nFound " (claude-reader-test--visible)))
-          (should (string-search "\n▾ Show less\n\nThanks" (claude-reader-test--visible)))
+          (should (string-search "Open conversation\nResult\n\nFound "
+                                 (claude-reader-test--visible)))
+          (should (string-search "\n↑ Show less\n\nThanks" (claude-reader-test--visible)))
           (should (claude-reader-test--bold-p "three"))
           (claude-reader-refresh)
-          (should (string-search "\n▾ Show less\n\nThanks" (claude-reader-test--visible)))
-          (goto-char (claude-reader-test--find "Agent"))
-          (claude-reader-toggle-fold)
+          (should (string-search "\n↑ Show less\n\nThanks" (claude-reader-test--visible)))
+          (push-button (claude-reader-test--find "Agent"))
+          (should (equal (claude-reader-test--visible) folded))
           (goto-char (- (claude-reader-test--find "\nThanks") 1))
           (execute-kbd-macro (kbd "TAB"))
           (should (< (point) (claude-reader-test--find "Result")))
@@ -1048,7 +1114,7 @@ META is what its .meta.json has, and ENTRIES its messages."
       (claude-reader-test--with-reader
           ((claude-reader-test--prompt "u1" nil "Go") (car entries) (cadr entries))
         (let ((shown (claude-reader-test--visible)))
-          (should (string-search "\n↳ Agent \"Explore\" finished · ▸ Show reply · Open conversation\n"
+          (should (string-search "\n↳ Agent \"Explore\" finished · Open conversation\n"
                                  shown))
           (should (= (cl-count ?↳ shown) 1)))
         (goto-char (claude-reader-test--find "Agent"))
