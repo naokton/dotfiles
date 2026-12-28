@@ -344,7 +344,6 @@ A title is (RANK . TEXT), and one of a lower rank does not replace TITLE."
 
 (defun claude-reader--entry-model (entry)
   (when-let* (((equal (alist-get 'type entry) "assistant"))
-              ((not (alist-get 'isSidechain entry)))
               (id (alist-get 'model (alist-get 'message entry)))
               ;; Recorded for an API error.
               ((not (equal id "<synthetic>"))))
@@ -499,16 +498,16 @@ Return nil for one whose report came as a message."
                     (claude-reader--unescape
                      (substring text (+ beg (length open)) end)))))
          (id (funcall field "task-id"))
-         (summary (funcall field "summary"))
+         (summary (or (funcall field "summary") "Background task update"))
          (reply (string-trim (or (funcall field "result") ""))))
     (unless (claude-reader--handed-back-p reply)
       (list 'event
-            :text (or summary "Background task update")
+            :text summary
             :time time
             ;; A subagent that failed may have no reply, and a background
             ;; command has an id too.
             :report (when (and id (or (not (string-empty-p reply))
-                                      (string-prefix-p "Agent \"" (or summary ""))))
+                                      (string-prefix-p "Agent \"" summary)))
                       (cons id reply))))))
 
 (defun claude-reader--agent-result (result time)
@@ -554,12 +553,11 @@ Return nil if ATTACHMENT is not one, or one that is not shown."
                                   ""))))
        (unless (string-empty-p text) (list 'text :text text))))
     ("tool_use"
-     (cond
-      ;; A subagent's report, which its conversation ends with.
-      ((equal (alist-get 'name block) "SubagentHandback")
-       (when-let* ((report (alist-get 'message (alist-get 'input block))))
-         (list 'text :text (string-trim report))))
-      (t (list 'tool :block block))))))
+     (if (equal (alist-get 'name block) "SubagentHandback")
+         ;; A subagent's report, which its conversation ends with.
+         (when-let* ((report (alist-get 'message (alist-get 'input block))))
+           (list 'text :text (string-trim report)))
+       (list 'tool :block block)))))
 
 (defun claude-reader--turn-end-p (entry)
   "Return non-nil if ENTRY, Claude's message, ends a turn.
