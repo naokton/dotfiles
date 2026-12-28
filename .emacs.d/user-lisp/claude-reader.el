@@ -82,12 +82,6 @@
 A full-width character counts as two columns."
   :type 'natnum)
 
-(defcustom claude-reader-toc-replies t
-  "When non-nil, list Claude's reply under each prompt in the table of contents.
-The entry is the first sentence of the turn's last reply, which states
-its outcome."
-  :type 'boolean)
-
 (defcustom claude-reader-prompt-max-lines 10
   "Lines that a folded prompt shows, or nil to fold none."
   :type '(choice (natnum :tag "Lines") (const :tag "Do not fold" nil)))
@@ -115,8 +109,7 @@ its outcome."
 
 (defface claude-reader-done '((t :inherit shadow :height 0.9))
   "Face for times and durations.
-They are the time above a prompt, the line that ends a turn, and a
-turn's duration in the table of contents.")
+They are the time above a prompt and the line that ends a turn.")
 
 (defface claude-reader-rule
   '((t :inherit markdown-ts-thematic-break :overline t :extend t))
@@ -1456,18 +1449,6 @@ UUID is the transcript entry's."
            part))))
     (overlay-put (make-overlay part (point)) 'claude-reader-agent id)))
 
-(defun claude-reader--reply-label (text)
-  "Return the table of contents entry of Claude's reply TEXT.
-It is the first sentence, without bold and code markup, indented under
-the prompt."
-  (let* ((line (replace-regexp-in-string
-                "\\*\\*\\|`" "" (substring text 0 (string-search "\n" text))))
-         (sentence (if (string-match "\\`.*?\\(?:。\\|[.!?]\\(?: \\|\\'\\)\\)" line)
-                       (match-string 0 line)
-                     line)))
-    (concat "    " (truncate-string-to-width
-                    (string-trim sentence) claude-reader-toc-width nil nil "…"))))
-
 (defun claude-reader--format-duration (s)
   "Return the duration S seconds as in \"1h 2m\", \"1m 37s\" or \"45s\"."
   (let ((s (round s)))
@@ -1496,14 +1477,6 @@ the prompt."
     (put-text-property beg (1+ beg) 'claude-reader-done label)
     (setq claude-reader--working nil)))
 
-(defun claude-reader--last-mark (prop beg end)
-  "Return the last match of non-nil PROP that starts between BEG and END."
-  (save-excursion
-    (goto-char end)
-    (when-let* ((match (text-property-search-backward prop nil nil))
-                ((>= (prop-match-beginning match) beg)))
-      match)))
-
 (defun claude-reader--start-work (kind role time)
   "Start work at TIME, or go on with the last, if a part starts a turn.
 KIND and ROLE are the part's.  Going on removes the line of the last end."
@@ -1516,11 +1489,11 @@ KIND and ROLE are the part's.  Going on removes the line of the last end."
    ;; work: the last turn's end was only a pause.  Remove its line, with the
    ;; newline before it, and time the work from its prompt still.
    ((and (eq kind 'event) (eq claude-reader--last-kind 'done))
+    (goto-char (point-max))
     (claude-reader--truncate
      (max (point-min)
           (1- (prop-match-beginning
-               (claude-reader--last-mark 'claude-reader-done
-                                         (point-min) (point-max))))))
+               (text-property-search-backward 'claude-reader-done)))))
     (setq claude-reader--working t))
    (t
     (setq claude-reader--work-start (and time (date-to-time time))
@@ -1555,10 +1528,7 @@ The rest is as `claude-reader--entry-parts' says."
       ((or 'done 'interrupted) (claude-reader--insert-end kind time))
       ('prompt (claude-reader--insert-prompt text images time uuid))
       (_ (claude-reader--insert-markdown text)
-         (put-text-property beg (point) 'claude-reader-uuid uuid)
-         ;; On the first character only, so each reply has its own mark.
-         (put-text-property beg (1+ beg) 'claude-reader-reply
-                            (claude-reader--reply-label text)))))
+         (put-text-property beg (point) 'claude-reader-uuid uuid))))
   (setq claude-reader--last-kind kind))
 
 (defun claude-reader--insert-entries (entries)
@@ -1623,28 +1593,12 @@ and marked with an arrow, so it does not pass for the prompt itself."
                (funcall dim limits))))))
 
 (defun claude-reader--imenu-index ()
-  "Return an imenu index with the user's prompts and the last reply to each."
-  (let ((end (point-max))
-        (index nil))
-    ;; From the last prompt, each entry pushed before the ones that follow it.
-    (pcase-dolist (`(,pos ,title ,clock) claude-reader--prompts)
-      (when-let* ((claude-reader-toc-replies)
-                  (reply (claude-reader--last-mark 'claude-reader-reply pos end)))
-        ;; Several turns can follow a prompt, as subagents report back:
-        ;; show the last reply, and the duration of the last turn.
-        (let ((done (claude-reader--last-mark 'claude-reader-done pos end)))
-          (push (cons (concat (prop-match-value reply)
-                              (when done
-                                (propertize (concat " · " (prop-match-value done))
-                                            'face 'claude-reader-done)))
-                      (prop-match-beginning reply))
-                index)))
-      (push (cons (propertize (if clock (concat clock " " title) title)
+  "Return an imenu index with the user's prompts."
+  (mapcar (pcase-lambda (`(,pos ,title ,clock))
+            (cons (propertize (if clock (concat clock " " title) title)
                               'face 'claude-reader-prompt)
-                  pos)
-            index)
-      (setq end pos))
-    index))
+                  pos))
+          (reverse claude-reader--prompts)))
 
 (defun claude-reader-next-prompt (&optional n)
   "Move to the start of the Nth next prompt; with negative N, a previous one.

@@ -200,7 +200,7 @@ USAGE is an alist of the tokens."
       (claude-reader--wrap-tables (selected-window))
       (should-not (equal (claude-reader-test--text) wide))
       (should (looking-at-p "answer"))
-      (should (get-text-property (point-min) 'claude-reader-reply))
+      (should (get-text-property (point-min) 'claude-reader-uuid))
       (should (eq (char-after (caar claude-reader--prompts)) ?❯))
       ;; Only padding is stretched, and it is after font-lock too.
       (font-lock-ensure)
@@ -499,16 +499,16 @@ USAGE is an alist of the tokens."
     (should (length= claude-reader--prompts 1))))
 
 (ert-deftest claude-reader-test-imenu ()
-  "The table of contents has each prompt and the last reply to it."
+  "The table of contents has the prompts in order, without the replies."
   (claude-reader-test--with-reader
-      ((claude-reader-test--prompt "u1" nil "Question")
-       (claude-reader-test--reply "a1" "u1" "Working on it.")
-       (claude-reader-test--reply "a2" "a1" "It is **done**. More text.")
-       (claude-reader-test--done "d1" "a2" "10:00:30"))
+      ((claude-reader-test--prompt "u1" nil "First")
+       (claude-reader-test--reply "a1" "u1" "It is done.")
+       (claude-reader-test--done "d1" "a1" "10:00:30")
+       (claude-reader-test--prompt "u2" "d1" "Second"))
     (let ((labels (mapcar #'car (claude-reader--imenu-index))))
       (should (length= labels 2))
-      (should (string-suffix-p " Question" (nth 0 labels)))
-      (should (equal (string-trim (nth 1 labels)) "It is done. · 30s")))))
+      (should (string-suffix-p " First" (nth 0 labels)))
+      (should (string-suffix-p " Second" (nth 1 labels))))))
 
 ;;; Folding
 
@@ -842,7 +842,7 @@ META is what its .meta.json has, and ENTRIES its messages."
           (claude-reader-toggle-fold)
           (claude-reader-toggle-fold)
           (should-not (invisible-p (point)))
-          (should (equal (length (claude-reader--imenu-index)) 2)))))))
+          (should (equal (length (claude-reader--imenu-index)) 1)))))))
 
 (ert-deftest claude-reader-test-report-is-unescaped ()
   "A report shows the characters that its notification escapes."
