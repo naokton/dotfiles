@@ -805,7 +805,8 @@ current prompt draft with emacsclient."
 (leaf claude-reader
   ;; In user-lisp. Shows the messages of the Claude Code session in a ghostel
   ;; terminal in variable pitch, in the terminal's window.
-  :commands claude-reader-toggle claude-reader-terminal-session-id
+  :commands claude-reader-toggle
+  :autoload claude-reader-terminal-session-id
   :config
   (doom-modeline-def-segment claude-reader-title
     "The conversation's title, cut to leave room for the rest of the mode line."
