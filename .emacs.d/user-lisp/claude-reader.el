@@ -2118,24 +2118,29 @@ relative to."
           (claude-reader--find-transcript id)))
     claude-reader--transcript))
 
+(defconst claude-reader--gc-threshold (* 100 1024 1024)
+  "What `gc-cons-threshold' is at least while a conversation is shown.
+Reading a long one would set off many collections.")
+
 (defun claude-reader--update ()
   "Follow the terminal's session and append new transcript lines."
-  (let ((transcript (claude-reader--current-transcript)))
-    (unless (equal transcript claude-reader--transcript)
-      ;; At the first transcript, keep the name that `claude-reader-btw' gave.
-      (when claude-reader--transcript
-        (rename-buffer (claude-reader--buffer-name
-                        (claude-reader--terminal-title claude-reader--terminal))
-                       t))
-      (claude-reader--reset transcript)))
-  (claude-reader--update-status)
-  (when-let* ((transcript claude-reader--transcript)
-              (size (file-attribute-size (file-attributes transcript))))
-    ;; A file shorter than what was read was rewritten: read it again.
-    (when (< size claude-reader--offset)
-      (claude-reader--reset transcript))
-    (when (> size claude-reader--offset)
-      (claude-reader--append-new size))))
+  (let ((gc-cons-threshold (max gc-cons-threshold claude-reader--gc-threshold)))
+    (let ((transcript (claude-reader--current-transcript)))
+      (unless (equal transcript claude-reader--transcript)
+        ;; At the first transcript, keep the name that `claude-reader-btw' gave.
+        (when claude-reader--transcript
+          (rename-buffer (claude-reader--buffer-name
+                          (claude-reader--terminal-title claude-reader--terminal))
+                         t))
+        (claude-reader--reset transcript)))
+    (claude-reader--update-status)
+    (when-let* ((transcript claude-reader--transcript)
+                (size (file-attribute-size (file-attributes transcript))))
+      ;; A file shorter than what was read was rewritten: read it again.
+      (when (< size claude-reader--offset)
+        (claude-reader--reset transcript))
+      (when (> size claude-reader--offset)
+        (claude-reader--append-new size)))))
 
 (defun claude-reader--tick ()
   "Update the reader buffers that are shown, and stop when none is left."
@@ -2208,10 +2213,11 @@ relative to."
     (current-buffer)))
 
 (defun claude-reader--show (reader)
-  (with-current-buffer reader (claude-reader--update))
-  (pop-to-buffer-same-window reader)
-  ;; Fit the tables in the window now: doing it later can move point.
-  (redisplay)
+  (let ((gc-cons-threshold (max gc-cons-threshold claude-reader--gc-threshold)))
+    (with-current-buffer reader (claude-reader--update))
+    (pop-to-buffer-same-window reader)
+    ;; Fit the tables in the window now: doing it later can move point.
+    (redisplay))
   ;; At the end, the window follows new messages.
   (goto-char (point-max))
   (unless claude-reader--timer
