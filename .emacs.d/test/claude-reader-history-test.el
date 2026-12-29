@@ -88,6 +88,27 @@ NAME is relative to the projects directory."
                    '(("new" "two lines" "2026-01-03 10:00:00")
                      ("old" "名前" "2026-01-02 10:00:00"))))))
 
+(ert-deftest claude-reader-history-test-context ()
+  "A session's context is the one at Claude's last message that has it."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl"
+                  (claude-reader-test--done "1" nil "10:00:00" nil '((input_tokens . 1)))
+                  (claude-reader-test--prompt "2" "1" "one")
+                  (claude-reader-test--done "3" "2" "10:01:00" nil
+                                            '((input_tokens . 10)
+                                              (cache_read_input_tokens . 27000)
+                                              (output_tokens . 990)))
+                  ;; An API error is recorded with no tokens.
+                  (claude-reader-test--done "4" "3" "10:02:00" nil '((input_tokens . 0)))
+                  ;; Claude Code can write a long entry after the last message.
+                  (claude-reader-test--prompt
+                   "5" "4" (concat "\"usage\":{" (make-string 100000 ?あ))))
+            (list "-w/2.jsonl"
+                  (claude-reader-test--prompt "1" nil "no reply")))
+    (let ((default-directory (claude-reader-history--root)))
+      (should (equal (claude-reader-history--context "-w/1.jsonl") 28000))
+      (should-not (claude-reader-history--context "-w/2.jsonl")))))
+
 (ert-deftest claude-reader-history-test-search-messages-only ()
   "Only what the user and Claude wrote matches, with all the words."
   (claude-reader-history-test--with-files

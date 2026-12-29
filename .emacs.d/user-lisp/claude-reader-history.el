@@ -104,6 +104,28 @@ may be a command such as /exit."
          (puthash file (buffer-substring-no-properties (point) (pos-eol)) times))))
     times))
 
+(defun claude-reader-history--context (file)
+  "Return the context's total tokens at Claude's last message in FILE, or nil."
+  (let* ((size (file-attribute-size (file-attributes file)))
+         (start size)
+         (length 65536)
+         (total nil))
+    ;; Start with only the end of FILE, to be fast.  Claude Code can write a
+    ;; prompt_snapshot of hundreds of kilobytes after the last message.
+    (while (and (null total) (> start 0))
+      (setq start (max 0 (- size length))
+            length (* 4 length))
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert-file-contents-literally file nil start size)
+        (goto-char (point-max))
+        (while (and (null total) (search-backward "\"usage\":{" nil t))
+          (forward-line 0)
+          (setq total (cdr (ignore-errors
+                             (claude-reader--entry-context
+                              (save-excursion (claude-reader--parse-entry)))))))))
+    total))
+
 (defun claude-reader-history--sessions ()
   "Return the sessions, newest first, as plists of :file :time :title :directory."
   (let ((titles (claude-reader-history--titles))
@@ -144,7 +166,13 @@ may be a command such as /exit."
           (propertize (truncate-string-to-width
                        (claude-reader-history--project session) width nil ?\s "…")
                       'face 'font-lock-keyword-face)
-          "  "
+          (propertize
+           (format "  %5s  "
+                   (if-let* ((total (claude-reader-history--context
+                                     (plist-get session :file))))
+                       (file-size-human-readable total 'si)
+                     ""))
+           'face 'shadow)
           (plist-get session :title)))
 
 ;;; Search
