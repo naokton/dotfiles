@@ -228,6 +228,23 @@ PREFIX is nil in a code block, where the line's own indent is used."
                         (treesit-node-start node) 'markdown-ts-code-block))))
     (overlay-put ov 'priority -2)))
 
+;; Before new text is displayed, Emacs creates a parser for each paragraph and
+;; code block in it, which is slow on macOS, though most of a conversation is
+;; never displayed.  So create them only where font-lock is about to need them.
+
+(defvar claude-reader--fontifying nil
+  "Non-nil while font-lock works on a part of the buffer.")
+
+(define-advice treesit-font-lock-fontify-region (:around (&rest args) claude-reader)
+  "Let `treesit-update-ranges' work in a reader."
+  (let ((claude-reader--fontifying t))
+    (apply args)))
+
+(define-advice treesit-update-ranges (:before-while (&rest _) claude-reader)
+  "In a reader, do nothing unless font-lock needs the parsers."
+  (or claude-reader--fontifying
+      (not (derived-mode-p 'claude-reader-mode))))
+
 (define-derived-mode claude-reader-mode markdown-ts-view-mode "Claude Reader"
   "Major mode for reading a Claude Code session's messages."
   ;; The text is generated; undo would only keep copies of it.
