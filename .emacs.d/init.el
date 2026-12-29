@@ -1521,10 +1521,11 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
       (:around (collect &rest args) my/no-diff-syntax)
     (let ((diff-font-lock-syntax nil))
       (apply collect args)))
-  ;; Color the lines of a diff as Magit does. The faces that
-  ;; `diff-mode' gives the text do not suffice: the block's gray background, an
-  ;; overlay, covers theirs, and they are wrong for a block in a list or quote,
-  ;; whose indentation `diff-mode' takes for a part of the diff.
+  ;; Give the added, removed and @@ lines of a diff the backgrounds they have in
+  ;; `diff-mode'. The faces that `diff-mode' gives the text do not suffice: the
+  ;; block's gray background, an overlay, covers theirs, and they are wrong for a
+  ;; block in a list or quote, whose indentation `diff-mode' takes for a part of
+  ;; the diff.
   (define-advice markdown-ts--fontify-code-block
       (:after (node _override start end &rest _) my/diff-colors)
     (save-excursion
