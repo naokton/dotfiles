@@ -1421,6 +1421,7 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-visual-wrap)
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-ignore-margin-clicks)
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-hide-quote-marks)
+  ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-remove-diff-colors)
   (markdown-ts-view-mode-hook . my/markdown-keep-point-after-clicks)
   :config
   (defvar-keymap my/markdown-outline-override-map
@@ -1510,7 +1511,59 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
       (:around (fontify node &rest args) my/stay-in-node)
     (save-restriction
       (narrow-to-region (point-min) (treesit-node-end node))
-      (apply fontify node args))))
+      (apply fontify node args)))
+  ;; Workaround for Emacs 31.1.90. With two diffs in the buffer, the syntax
+  ;; highlighting of `diff-mode' narrows to the wrong one and signals an error,
+  ;; which leaves the text around them without its faces. Turn it off: it adds
+  ;; only overlays, which are not copied to the Markdown buffer anyway.
+  (defvar diff-font-lock-syntax)
+  (define-advice markdown-ts--fontify-non-ts-collect-faces
+      (:around (collect &rest args) my/no-diff-syntax)
+    (let ((diff-font-lock-syntax nil))
+      (apply collect args)))
+  ;; Color the lines of a diff as Magit does. The faces that
+  ;; `diff-mode' gives the text do not suffice: the block's gray background, an
+  ;; overlay, covers theirs, and they are wrong for a block in a list or quote,
+  ;; whose indentation `diff-mode' takes for a part of the diff.
+  (define-advice markdown-ts--fontify-code-block
+      (:after (node _override start end &rest _) my/diff-colors)
+    (save-excursion
+      (goto-char (treesit-node-start (treesit-node-parent node)))
+      (let ((indent (- (point) (pos-bol)))
+            (end (min end (treesit-node-end node))))
+        (goto-char (max start (treesit-node-start node)))
+        (forward-line 0)
+        (when (memq (markdown-ts--language-at-node node) '(diff patch))
+          (require 'diff-mode)
+          ;; Negative priorities keep the selected region visible above the block
+          ;; and its lines. The overlay of `claude-reader--mark-opened' is also
+          ;; -1, but a line's is nested in it, and so is drawn above it.
+          (when-let* ((block (cdr (get-char-property-and-overlay
+                                   (point) 'markdown-ts-code-block))))
+            (overlay-put block 'priority -2))
+          (while (< (point) end)
+            (skip-chars-forward " \t>" (+ (point) indent))
+            (when-let* ((face (cond
+                               ;; The lines with the names of the files.
+                               ((or (looking-at "--- .*\n[ \t>]*\\+\\+\\+ ")
+                                    (and (looking-at "\\+\\+\\+ ")
+                                         (looking-back "^[ \t>]*--- .*\n[ \t>]*"
+                                                       (pos-bol 0))))
+                                nil)
+                               ((looking-at "@@") 'diff-hunk-header)
+                               ((looking-at "\\+") 'diff-added)
+                               ((looking-at "-") 'diff-removed)))
+                        (ov (make-overlay (point) (pos-bol 2))))
+              (overlay-put ov 'my/diff-colors t)
+              (overlay-put ov 'face `(:inherit ,face :extend t))
+              (overlay-put ov 'priority -1)
+              (overlay-put ov 'evaporate t))
+            (forward-line 1))))))
+  (defun my/markdown-remove-diff-colors ()
+    "Remove the colors of diffs along with the faces, before font-lock adds both."
+    (add-function :before (local 'font-lock-unfontify-region-function)
+                  (lambda (beg end)
+                    (remove-overlays beg end 'my/diff-colors t)))))
 
 (leaf makefile-gmake-mode
   :mode "[Mm]akefile\\'")
