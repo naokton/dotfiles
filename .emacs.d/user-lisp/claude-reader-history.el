@@ -8,6 +8,9 @@
 ;; The search has no index.  Ripgrep finds the transcript lines that have the
 ;; longest word, and Emacs parses only these, to match the message's text: a
 ;; line also has much that the reader does not show.
+;;
+;; The list previews the whole session.  That takes long for a large one, so
+;; a key typed meanwhile interrupts it.
 
 ;;; Code:
 
@@ -15,6 +18,7 @@
 (require 'seq)
 (require 'subr-x)
 
+(declare-function consult--buffer-preview "consult")
 (declare-function consult--dynamic-collection "consult")
 (declare-function consult--lookup-candidate "consult")
 (declare-function consult--read "consult")
@@ -175,6 +179,65 @@ may be a command such as /exit."
            'face 'shadow)
           (plist-get session :title)))
 
+;;; Preview
+
+(defvar claude-reader-history--interruptions 0
+  "How many previews were interrupted.")
+
+(defun claude-reader-history--lookup (&rest args)
+  "Look up the session as `consult--lookup-candidate' does with ARGS."
+  ;; Consult does not preview a candidate equal to the last one, even if that
+  ;; preview was interrupted, so make it differ.
+  (when-let* ((session (apply #'consult--lookup-candidate args)))
+    `(,@session :interruptions ,claude-reader-history--interruptions)))
+
+(defun claude-reader-history--preview-buffer (session)
+  "Return a new reader of SESSION, or nil if the user typed meanwhile."
+  (let ((buffer (claude-reader--transcript-buffer (plist-get session :file)
+                                                  (plist-get session :directory)))
+        (done nil))
+    (unwind-protect
+        (with-current-buffer buffer
+          (while-no-input
+            (claude-reader--update)
+            (goto-char (point-max))
+            (setq done t)))
+      (unless done
+        (setq claude-reader-history--interruptions
+              (1+ claude-reader-history--interruptions))
+        (kill-buffer buffer)))
+    (and done buffer)))
+
+(defun claude-reader-history--reader (session)
+  "Return the reader that opening SESSION would reuse, or nil."
+  (let* ((file (plist-get session :file))
+         (terminal (claude-reader--session-terminal (file-name-base file))))
+    (or (and terminal (claude-reader-terminal-reader terminal))
+        (claude-reader--past-reader file))))
+
+(defun claude-reader-history--state ()
+  "Return a Consult state function that previews sessions in readers."
+  (let ((preview (consult--buffer-preview))
+        (made nil))
+    (lambda (action session)
+      (pcase action
+        ('preview
+         (let ((buffer (and session
+                            (or (claude-reader-history--reader session)
+                                (car (push (claude-reader-history--preview-buffer session)
+                                           made))))))
+           ;; If it was interrupted, keep showing the previous preview.
+           (when (or buffer (null session))
+             (funcall preview 'preview buffer))))
+        ('return
+         (funcall preview 'return nil)
+         ;; Opening the chosen session reuses its preview.
+         (let ((chosen (and session (claude-reader-history--reader session))))
+           (dolist (buffer made)
+             (when (and (buffer-live-p buffer) (not (eq buffer chosen)))
+               (kill-buffer buffer)))))
+        (_ (funcall preview action nil))))))
+
 ;;; Search
 
 (defun claude-reader-history--shown-p (uuid file)
@@ -302,7 +365,9 @@ may be a command such as /exit."
           i))
        sessions)
       :prompt "Session: "
-      :lookup #'consult--lookup-candidate
+      :lookup #'claude-reader-history--lookup
+      :state (claude-reader-history--state)
+      :preview-key '(:debounce 0.3 any)
       :history 'claude-reader-history--list-history
       :require-match t
       :sort nil))))
