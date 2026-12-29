@@ -1510,7 +1510,16 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
       (:around (fontify node &rest args) my/stay-in-node)
     (save-restriction
       (narrow-to-region (point-min) (treesit-node-end node))
-      (apply fontify node args))))
+      (apply fontify node args)))
+  ;; Workaround for Emacs 31.1.90. With two diffs in the buffer, the syntax
+  ;; highlighting of `diff-mode' narrows to the wrong one and signals an error,
+  ;; which leaves the text around them without its faces. Turn it off: it adds
+  ;; only overlays, which are not copied to the Markdown buffer anyway.
+  (defvar diff-font-lock-syntax)
+  (define-advice markdown-ts--fontify-non-ts-collect-faces
+      (:around (collect &rest args) my/no-diff-syntax)
+    (let ((diff-font-lock-syntax nil))
+      (apply collect args))))
 
 (leaf makefile-gmake-mode
   :mode "[Mm]akefile\\'")
