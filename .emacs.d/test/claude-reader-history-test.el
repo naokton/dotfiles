@@ -88,6 +88,100 @@ NAME is relative to the projects directory."
                    '(("new" "two lines" "2026-01-03 10:00:00")
                      ("old" "名前" "2026-01-02 10:00:00"))))))
 
+(ert-deftest claude-reader-history-test-context ()
+  "A session's context is the one at Claude's last message that has it."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl"
+                  (claude-reader-test--done "1" nil "10:00:00" nil '((input_tokens . 1)))
+                  (claude-reader-test--prompt "2" "1" "one")
+                  (claude-reader-test--done "3" "2" "10:01:00" nil
+                                            '((input_tokens . 10)
+                                              (cache_read_input_tokens . 27000)
+                                              (output_tokens . 990)))
+                  ;; An API error is recorded with no tokens.
+                  (claude-reader-test--done "4" "3" "10:02:00" nil '((input_tokens . 0)))
+                  ;; Claude Code can write a long entry after the last message.
+                  (claude-reader-test--prompt
+                   "5" "4" (concat "\"usage\":{" (make-string 100000 ?あ))))
+            (list "-w/2.jsonl"
+                  (claude-reader-test--prompt "1" nil "no reply")))
+    (let ((default-directory (claude-reader-history--root)))
+      (should (equal (claude-reader-history--context "-w/1.jsonl") 28000))
+      (should-not (claude-reader-history--context "-w/2.jsonl")))))
+
+(defmacro claude-reader-history-test--with-previews (&rest body)
+  "Evaluate BODY with `sessions', two, and `state', their preview function.
+`shown' is a list of the buffers previewed, the most recent first."
+  (declare (indent 0) (debug t))
+  `(claude-reader-history-test--with-files
+       (mapcar (lambda (i)
+                 (list (format "-w/%d.jsonl" i)
+                       (claude-reader-history-test--directory "/w")
+                       (claude-reader-test--prompt "1" "a" "prompt")))
+               '(1 2))
+     (let ((sessions (claude-reader-history--sessions))
+           (shown nil))
+       (cl-letf (((symbol-function 'consult--buffer-preview)
+                  (lambda () (lambda (action buffer)
+                               (when (eq action 'preview) (push buffer shown))))))
+         (let ((state (claude-reader-history--state)))
+           ,@body)))))
+
+(ert-deftest claude-reader-history-test-preview ()
+  "A preview is made once, and only the chosen session's stays at the end."
+  (claude-reader-history-test--with-previews
+    (dolist (i '(0 1 0))
+      (funcall state 'preview (nth i sessions)))
+    (pcase-let ((`(,again ,second ,first) shown))
+      (should (eq again first))
+      (funcall state 'preview nil)
+      (should-not (car shown))
+      (funcall state 'return (car sessions))
+      (should (buffer-live-p first))
+      (should-not (buffer-live-p second)))))
+
+(ert-deftest claude-reader-history-test-preview-of-left-session ()
+  "A terminal's reader previews the session that the terminal runs now."
+  (claude-reader-history-test--with-previews
+    (claude-reader-history--open (car sessions))
+    (let ((reader (current-buffer))
+          (terminal (generate-new-buffer "terminal")))
+      (unwind-protect
+          (progn
+            (setq claude-reader--terminal terminal)
+            (funcall state 'preview (car sessions))
+            (should-not (eq (car shown) reader))
+            ;; The terminal now runs the second one; its reader still shows
+            ;; the first.
+            (cl-letf (((symbol-function 'claude-reader--session-terminal)
+                       (lambda (_) terminal)))
+              (funcall state 'preview (cadr sessions)))
+            (should (eq (car shown) reader)))
+        (setq claude-reader--terminal nil)
+        (kill-buffer terminal)))))
+
+(ert-deftest claude-reader-history-test-preview-interrupted ()
+  "An interrupted preview is not shown, and is made when asked for again."
+  (claude-reader-history-test--with-previews
+    (let ((buffers (claude-reader--buffers))
+          (lookup (lambda ()
+                    (cl-letf (((symbol-function 'consult--lookup-candidate) #'identity))
+                      (claude-reader-history--lookup (car sessions)))))
+          (session nil))
+      (setq session (funcall lookup))
+      (should (equal session (funcall lookup)))
+      (cl-letf (((symbol-function 'claude-reader--update)
+                 ;; As `while-no-input' does when the user types.
+                 (lambda () (throw throw-on-input t))))
+        (funcall state 'preview session))
+      (should-not shown)
+      (should (equal (claude-reader--buffers) buffers))
+      (should-not (equal session (funcall lookup)))
+      (funcall state 'preview (funcall lookup))
+      (should (buffer-live-p (car shown)))
+      (funcall state 'return nil)
+      (should-not (buffer-live-p (car shown))))))
+
 (ert-deftest claude-reader-history-test-search-messages-only ()
   "Only what the user and Claude wrote matches, with all the words."
   (claude-reader-history-test--with-files
