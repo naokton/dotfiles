@@ -160,6 +160,9 @@ Do not press Enter while Claude Code is asking something: it would answer."
   )
 
 (leaf *language
+  :custom
+  ;; The fonts show characters such as … → ─ in one column, not two.
+  (cjk-ambiguous-chars-are-wide . nil)
   :config
   ;; This sets default-input-method, so it must run before the ddskk block.
   (set-language-environment "Japanese"))
