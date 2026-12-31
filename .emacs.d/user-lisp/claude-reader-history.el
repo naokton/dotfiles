@@ -92,12 +92,13 @@ The titles are as `claude-reader--newer-title' returns them."
            (puthash file (claude-reader--newer-title title entry) titles)))))
     titles))
 
-(defun claude-reader-history--directories ()
-  "Return a hash table from transcripts to the directory each started in."
+(defun claude-reader-history--directories (&optional files)
+  "Return a hash table from transcripts to the directory each started in.
+The transcripts are FILES, or all if nil."
   (let ((directories (make-hash-table :test #'equal)))
     (with-temp-buffer
       (claude-reader-history--rg
-       nil "--max-count=1" "--only-matching" "--regexp=\"cwd\":\"([^\"\\\\\\x00]|\\\\.)*\"")
+       files "--max-count=1" "--only-matching" "--regexp=\"cwd\":\"([^\"\\\\\\x00]|\\\\.)*\"")
       (claude-reader-history--each-line
        (lambda (file)
          (unless (gethash file directories)
@@ -403,6 +404,21 @@ A message matches if it has all the words typed.  Tool output is not searched."
       (claude-reader-history--open session)
       (unless (claude-reader-goto-message uuid words)
         (message "This message is no longer in the session")))))
+
+;;;###autoload
+(defun claude-reader-find-session (id)
+  "Show the Claude Code session ID, of any project, in a reader.
+Interactively, the default is the id at point."
+  (interactive
+   (let ((default (thing-at-point 'uuid)))
+     (list (string-trim (read-string (format-prompt "Session id" default)
+                                     nil nil default)))))
+  (let ((file (or (claude-reader--find-transcript id)
+                  (user-error "No session with the id %s" id))))
+    (claude-reader-open-transcript
+     file
+     ;; Not every transcript has one.
+     (gethash file (claude-reader-history--directories (list file)) "~/"))))
 
 (provide 'claude-reader-history)
 ;;; claude-reader-history.el ends here

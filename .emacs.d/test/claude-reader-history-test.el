@@ -207,6 +207,22 @@ NAME is relative to the projects directory."
       (funcall state 'return nil)
       (should-not (buffer-live-p (car shown))))))
 
+(ert-deftest claude-reader-history-test-find-session ()
+  "A session is shown by its id, with its own directory if it is recorded."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl"
+                  (claude-reader-history-test--directory temporary-file-directory)
+                  (claude-reader-test--prompt "1" "a" "prompt"))
+            (list "-w/2.jsonl"
+                  (claude-reader-history-test--line '(type . "mode"))))
+    (save-window-excursion
+      (pcase-dolist (`(,id . ,directory) `(("1" . ,temporary-file-directory)
+                                           ("2" . "~/")))
+        (claude-reader-find-session id)
+        (should (equal (file-name-base claude-reader--transcript) id))
+        (should (file-equal-p default-directory directory))))
+    (should-error (claude-reader-find-session "3") :type 'user-error)))
+
 (ert-deftest claude-reader-history-test-search-messages-only ()
   "Only what the user and Claude wrote matches, with all the words."
   (claude-reader-history-test--with-files
