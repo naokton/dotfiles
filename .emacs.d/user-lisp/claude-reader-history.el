@@ -56,13 +56,19 @@
 (defun claude-reader-history--each-line (function)
   "Call FUNCTION with the file name of each line found, point being after it."
   (goto-char (point-min))
-  (while (not (eobp))
-    (let ((next (pos-bol 2)))
-      (when (search-forward "\0" next t)
-        (funcall function (expand-file-name
-                           (buffer-substring-no-properties (pos-bol) (1- (point)))
-                           (claude-reader-history--root))))
-      (goto-char next))))
+  (let ((root (claude-reader-history--root))
+        (name nil)
+        (file nil))
+    (while (not (eobp))
+      (let ((next (pos-bol 2)))
+        (when (search-forward "\0" next t)
+          (let ((found (buffer-substring-no-properties (pos-bol) (1- (point)))))
+            ;; Expanding is slow, and a file's lines are together.
+            (unless (equal found name)
+              (setq name found
+                    file (expand-file-name name root))))
+          (funcall function file))
+        (goto-char next)))))
 
 ;;; Sessions
 
@@ -73,11 +79,17 @@ The titles are as `claude-reader--newer-title' returns them."
     (with-temp-buffer
       (claude-reader-history--rg
        nil "--regexp=^\\{\"type\":\"(custom-title|ai-title|last-prompt)\"")
+      ;; A long session has hundreds of titles, slow to parse.  From the newest,
+      ;; only an entry of a higher rank can replace the title already found.
+      (unless (bobp)
+        (reverse-region (point-min) (point-max)))
       (claude-reader-history--each-line
        (lambda (file)
-         (when-let* ((entry (ignore-errors (claude-reader--parse-entry))))
-           (puthash file (claude-reader--newer-title (gethash file titles) entry)
-                    titles)))))
+         (when-let* (((looking-at "{\"type\":\"\\([^\"]+\\)\""))
+                     (title (gethash file titles '(0)))
+                     ((> (claude-reader--title-rank (match-string 1)) (car title)))
+                     (entry (ignore-errors (claude-reader--parse-entry))))
+           (puthash file (claude-reader--newer-title title entry) titles)))))
     titles))
 
 (defun claude-reader-history--directories ()
@@ -93,26 +105,14 @@ The titles are as `claude-reader--newer-title' returns them."
            (puthash file (json-parse-buffer) directories)))))
     directories))
 
-(defun claude-reader-history--times ()
-  "Return a hash table from transcripts to the time of Claude's last message.
-A transcript's modification time can be later: Claude Code also writes to it
-when a session is only resumed and left.  So can the user's last entry, which
-may be a command such as /exit."
-  (let ((times (make-hash-table :test #'equal)))
-    (with-temp-buffer
-      (claude-reader-history--rg
-       nil "--only-matching" "--replace=$1"
-       "--regexp=\"type\":\"assistant\",.*\"timestamp\":\"([-0-9T:.]+Z)\"")
-      (claude-reader-history--each-line
-       (lambda (file)
-         (puthash file (buffer-substring-no-properties (point) (pos-eol)) times))))
-    times))
-
-(defun claude-reader-history--context (file)
-  "Return the context's total tokens at Claude's last message in FILE, or nil."
+(defun claude-reader-history--last-reply (file)
+  "Return (TIME . TOTAL) for Claude's last message in FILE.
+TOTAL is the context's total tokens, from an earlier message if the last has
+none.  Both are nil if there is no such message."
   (let* ((size (file-attribute-size (file-attributes file)))
          (start size)
          (length 65536)
+         (time nil)
          (total nil))
     ;; Start with only the end of FILE, to be fast.  Claude Code can write a
     ;; prompt_snapshot of hundreds of kilobytes after the last message.
@@ -123,31 +123,41 @@ may be a command such as /exit."
         (set-buffer-multibyte nil)
         (insert-file-contents-literally file nil start size)
         (goto-char (point-max))
-        (while (and (null total) (search-backward "\"usage\":{" nil t))
+        (while (and (null total) (search-backward "\"type\":\"assistant\"" nil t))
           (forward-line 0)
-          (setq total (cdr (ignore-errors
-                             (claude-reader--entry-context
-                              (save-excursion (claude-reader--parse-entry)))))))))
-    total))
+          (when-let* ((entry (ignore-errors
+                               (save-excursion (claude-reader--parse-entry))))
+                      ;; The first line can be cut, and still parse as a number.
+                      ((consp entry))
+                      ((equal (alist-get 'type entry) "assistant")))
+            (setq time (or time (alist-get 'timestamp entry))
+                  total (cdr (claude-reader--entry-context entry)))))))
+    (cons time total)))
 
 (defun claude-reader-history--sessions ()
-  "Return the sessions, newest first, as plists of :file :time :title :directory."
+  "Return the sessions, newest first, as plists.
+Each has :file, :time, :title, :directory and :context, its total tokens or nil."
   (let ((titles (claude-reader-history--titles))
-        (times (claude-reader-history--times))
         (sessions nil))
     (maphash
      (lambda (file directory)
        (when-let* ((attributes (file-attributes file))
                    ;; Older versions kept the subagents' transcripts here too.
                    ((not (string-prefix-p "agent-" (file-name-nondirectory file)))))
-         (push (list :file file
-                     :time (if-let* ((time (gethash file times)))
-                               (date-to-time time)
-                             (file-attribute-modification-time attributes))
-                     :title (or (cdr (gethash file titles))
-                                "(untitled)")
-                     :directory directory)
-               sessions)))
+         (pcase-let ((`(,time . ,total) (claude-reader-history--last-reply file)))
+           (push (list :file file
+                       ;; The modification time can be later than Claude's last
+                       ;; message: Claude Code also writes to a transcript when
+                       ;; its session is only resumed and left.  The user's
+                       ;; last entry, which may be /exit, can be later too.
+                       :time (if time
+                                 (date-to-time time)
+                               (file-attribute-modification-time attributes))
+                       :title (or (cdr (gethash file titles))
+                                  "(untitled)")
+                       :directory directory
+                       :context total)
+                 sessions))))
      (claude-reader-history--directories))
     (or (sort sessions :key (lambda (session) (plist-get session :time))
               :lessp #'time-less-p :reverse t)
@@ -172,8 +182,7 @@ may be a command such as /exit."
                       'face 'font-lock-keyword-face)
           (propertize
            (format "  %5s  "
-                   (if-let* ((total (claude-reader-history--context
-                                     (plist-get session :file))))
+                   (if-let* ((total (plist-get session :context)))
                        (file-size-human-readable total 'si)
                      ""))
            'face 'shadow)

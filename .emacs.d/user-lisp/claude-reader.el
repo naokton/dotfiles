@@ -369,14 +369,21 @@ A partly written last line is left for the next read."
        (seq-some (lambda (block) (equal (alist-get 'type block) type))
                  content)))
 
+(defconst claude-reader--title-fields
+  '(("custom-title" . customTitle) ("ai-title" . aiTitle) ("last-prompt" . lastPrompt))
+  "Alist from the types of entries that hold a title to its field, best first.")
+
+(defun claude-reader--title-rank (type)
+  "Return the rank of titles in entries of TYPE, 0 if they hold none."
+  (length (member type (mapcar #'car claude-reader--title-fields))))
+
 (defun claude-reader--newer-title (title entry)
   "Return the title that ENTRY gives its session, or TITLE if it has none.
 A title is (RANK . TEXT), and one of a lower rank does not replace TITLE."
-  (pcase-let ((`(,rank . ,text)
-               (pcase (alist-get 'type entry)
-                 ("custom-title" (cons 2 (alist-get 'customTitle entry)))
-                 ("ai-title" (cons 1 (alist-get 'aiTitle entry)))
-                 ("last-prompt" (cons 0 (alist-get 'lastPrompt entry))))))
+  (let* ((type (alist-get 'type entry))
+         (rank (claude-reader--title-rank type))
+         (field (cdr (assoc type claude-reader--title-fields)))
+         (text (and field (alist-get field entry))))
     ;; Claude Code also writes empty custom titles.
     (if (and text (not (string-blank-p text)) (>= rank (or (car title) 0)))
         (cons rank (truncate-string-to-width

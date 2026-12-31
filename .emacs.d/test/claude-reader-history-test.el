@@ -88,8 +88,24 @@ NAME is relative to the projects directory."
                    '(("new" "two lines" "2026-01-03 10:00:00")
                      ("old" "名前" "2026-01-02 10:00:00"))))))
 
-(ert-deftest claude-reader-history-test-context ()
-  "A session's context is the one at Claude's last message that has it."
+(ert-deftest claude-reader-history-test-empty-title ()
+  "An empty title, which Claude Code also writes, does not hide an earlier one."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl"
+                  (claude-reader-history-test--directory "/w")
+                  (claude-reader-history-test--line
+                   '(type . "custom-title") '(customTitle . "older"))
+                  (claude-reader-history-test--line
+                   '(type . "custom-title") '(customTitle . "newer"))
+                  (claude-reader-history-test--line
+                   '(type . "custom-title") '(customTitle . ""))
+                  (claude-reader-history-test--line
+                   '(type . "last-prompt") '(lastPrompt . "prompt"))))
+    (should (equal (plist-get (car (claude-reader-history--sessions)) :title)
+                   "newer"))))
+
+(ert-deftest claude-reader-history-test-last-reply ()
+  "The time is from Claude's last message, the context from the last with one."
   (claude-reader-history-test--with-files
       (list (list "-w/1.jsonl"
                   (claude-reader-test--done "1" nil "10:00:00" nil '((input_tokens . 1)))
@@ -104,10 +120,19 @@ NAME is relative to the projects directory."
                   (claude-reader-test--prompt
                    "5" "4" (concat "\"usage\":{" (make-string 100000 ?あ))))
             (list "-w/2.jsonl"
-                  (claude-reader-test--prompt "1" nil "no reply")))
+                  (claude-reader-test--prompt "1" nil "no reply"))
+            ;; The read of only the file's end starts among the 5s, so its first
+            ;; line parses as a number.
+            (list "-w/3.jsonl"
+                  (claude-reader-history-test--line
+                   `(message . ((content . ,(string-join (make-list 50000 "5") " "))
+                                (usage . ((input_tokens . 7)))))
+                   '(type . "assistant") '(timestamp . "time"))))
     (let ((default-directory (claude-reader-history--root)))
-      (should (equal (claude-reader-history--context "-w/1.jsonl") 28000))
-      (should-not (claude-reader-history--context "-w/2.jsonl")))))
+      (should (equal (claude-reader-history--last-reply "-w/1.jsonl")
+                     '("2026-01-01T10:02:00.000Z" . 28000)))
+      (should (equal (claude-reader-history--last-reply "-w/2.jsonl") '(nil)))
+      (should (equal (claude-reader-history--last-reply "-w/3.jsonl") '("time" . 7))))))
 
 (defmacro claude-reader-history-test--with-previews (&rest body)
   "Evaluate BODY with `sessions', two, and `state', their preview function.
