@@ -134,6 +134,18 @@ NAME is relative to the projects directory."
       (should (equal (claude-reader-history--last-reply "-w/2.jsonl") '(nil)))
       (should (equal (claude-reader-history--last-reply "-w/3.jsonl") '("time" . 7))))))
 
+(ert-deftest claude-reader-history-test-id-in-line ()
+  "A session's line has its id, hidden, and still ends with the title."
+  (let* ((id "0b6d1a3e-5c2f-4e0a-9d47-1f2e3a4b5c6d")
+         (line (claude-reader-history--session-line
+                `( :file ,(format "/projects/-w/%s.jsonl" id) :time 0
+                   :title "title" :directory "/w" :context 1000)
+                5)))
+    (should (string-match (concat id " \\(title\\)\\'") line))
+    (should-not (text-property-not-all (match-beginning 0) (match-beginning 1)
+                                       'invisible t line))
+    (should-not (get-text-property (match-beginning 1) 'invisible line))))
+
 (defmacro claude-reader-history-test--with-previews (&rest body)
   "Evaluate BODY with `sessions', two, and `state', their preview function.
 `shown' is a list of the buffers previewed, the most recent first."

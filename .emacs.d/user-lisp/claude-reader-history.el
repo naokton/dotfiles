@@ -186,6 +186,9 @@ Each has :file, :time, :title, :directory and :context, its total tokens or nil.
                        (file-size-human-readable total 'si)
                      ""))
            'face 'shadow)
+          ;; Before the title, for input such as "foo$" to match the title's end.
+          (propertize (concat (file-name-base (plist-get session :file)) " ")
+                      'invisible t)
           (plist-get session :title)))
 
 ;;; Preview
@@ -356,7 +359,9 @@ Each has :file, :time, :title, :directory and :context, its total tokens or nil.
 
 ;;;###autoload
 (defun claude-reader-history ()
-  "Choose a Claude Code session of any project, and show it in a reader."
+  "Choose a Claude Code session of any project, and show it in a reader.
+The input also matches the sessions' ids, which the list does not show.
+If point was on an id, \\<minibuffer-local-map>\\[next-history-element] inserts it."
   (interactive)
   (require 'consult)
   (let* ((sessions (claude-reader-history--sessions))
@@ -378,6 +383,7 @@ Each has :file, :time, :title, :directory and :context, its total tokens or nil.
       :state (claude-reader-history--state)
       :preview-key '(:debounce 0.3 any)
       :history 'claude-reader-history--list-history
+      :add-history (thing-at-point 'uuid)
       :require-match t
       :sort nil))))
 
