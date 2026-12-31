@@ -56,13 +56,19 @@
 (defun claude-reader-history--each-line (function)
   "Call FUNCTION with the file name of each line found, point being after it."
   (goto-char (point-min))
-  (while (not (eobp))
-    (let ((next (pos-bol 2)))
-      (when (search-forward "\0" next t)
-        (funcall function (expand-file-name
-                           (buffer-substring-no-properties (pos-bol) (1- (point)))
-                           (claude-reader-history--root))))
-      (goto-char next))))
+  (let ((root (claude-reader-history--root))
+        (name nil)
+        (file nil))
+    (while (not (eobp))
+      (let ((next (pos-bol 2)))
+        (when (search-forward "\0" next t)
+          (let ((found (buffer-substring-no-properties (pos-bol) (1- (point)))))
+            ;; Expanding is slow, and a file's lines are together.
+            (unless (equal found name)
+              (setq name found
+                    file (expand-file-name name root))))
+          (funcall function file))
+        (goto-char next)))))
 
 ;;; Sessions
 
