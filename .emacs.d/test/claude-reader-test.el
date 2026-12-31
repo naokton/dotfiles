@@ -745,7 +745,7 @@ USAGE is an alist of the tokens."
       ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 30) "10:00:00")
        (claude-reader-test--reply "a1" "u1" "reply")
        (claude-reader-test--prompt "u2" "a1" (claude-reader-test--lines 40) "10:01:00"))
-    (goto-char (point-min))
+    (goto-char (claude-reader-test--find "line 3"))
     (claude-reader-toggle-fold)
     (claude-reader-test--add
      (claude-reader-test--prompt "u3" "a1" (claude-reader-test--lines 50) "10:02:00"))
@@ -779,6 +779,156 @@ USAGE is an alist of the tokens."
       (should (= (window-start other) start))
       (should (= (window-point other) (point-max))))))
 
+(defmacro claude-reader-test--with-turns (&rest body)
+  "Evaluate BODY in a reader of three turns, the second with a long prompt."
+  (declare (indent 0) (debug t))
+  `(claude-reader-test--with-reader
+       ((claude-reader-test--prompt "u1" nil "first")
+        (claude-reader-test--reply "a1" "u1" "# One\n\nbody 1\n\n# Two\n\nbody 2")
+        (claude-reader-test--call "a2" "a1" "t1" '((command . "ls")))
+        (claude-reader-test--result "r1" "a2" "t1" "output 1")
+        (claude-reader-test--prompt "u2" "r1" (claude-reader-test--lines 30))
+        (claude-reader-test--reply "a3" "u2" "reply 2")
+        (claude-reader-test--prompt "u3" "a3" "third")
+        (claude-reader-test--reply "a4" "u3" "reply 3"))
+     ,@body))
+
+(defconst claude-reader-test--closed-turns
+  (concat "❯ 2026-01-01 10:00 …\nfirst\n\n"
+          "❯ 2026-01-01 10:00 …\n" (claude-reader-test--lines 10)
+          "\n↓ 20 more lines\n\n"
+          "❯ 2026-01-01 10:00 …\nthird"))
+
+(ert-deftest claude-reader-test-turn-folds ()
+  (claude-reader-test--with-turns
+    (let ((text (claude-reader-test--text))
+          (open (claude-reader-test--visible)))
+      (dolist (key '("TAB" "RET" "C-e TAB"))
+        (goto-char (point-min))
+        (execute-kbd-macro (kbd key))
+        (should (string-prefix-p "❯ 2026-01-01 10:00 …\nfirst\n\n❯ 2026-01-01 10:00\nline 1\n"
+                                 (claude-reader-test--visible)))
+        (execute-kbd-macro (kbd "TAB"))
+        (should (equal (claude-reader-test--visible) open)))
+      (should (equal (claude-reader-test--text) text)))))
+
+(ert-deftest claude-reader-test-headings-do-not-fold ()
+  (claude-reader-test--with-turns
+    (should-not outline-minor-mode)
+    ;; Moving between them still works.
+    (goto-char (point-min))
+    (execute-kbd-macro (kbd "C-c C-n C-c C-n"))
+    (should (looking-at-p "# Two"))))
+
+(ert-deftest claude-reader-test-tab-in-turn-closes-it ()
+  (claude-reader-test--with-turns
+    (let ((open (claude-reader-test--visible)))
+      (dolist (string '("first" "# Two" "body 2"))
+        (goto-char (claude-reader-test--find string))
+        (execute-kbd-macro (kbd "TAB"))
+        (should (string-prefix-p "❯ 2026-01-01 10:00 …\nfirst\n\n❯ 2026-01-01 10:00\nline 1\n"
+                                 (claude-reader-test--visible)))
+        (should (member (pos-bol) (list (point-min) (claude-reader-test--find "first"))))
+        (execute-kbd-macro (kbd "TAB"))
+        (should (equal (claude-reader-test--visible) open)))
+      ;; What is inside a turn closes alone.
+      (goto-char (claude-reader-test--find "Bash: ls"))
+      (execute-kbd-macro (kbd "TAB"))
+      (goto-char (claude-reader-test--find "output 1"))
+      (execute-kbd-macro (kbd "TAB"))
+      (should (equal (claude-reader-test--visible) open)))))
+
+(ert-deftest claude-reader-test-tab-at-end-keeps-following ()
+  (claude-reader-test--with-turns
+    (goto-char (point-max))
+    (dotimes (_ 2)
+      (execute-kbd-macro (kbd "TAB"))
+      (should (eobp)))
+    (claude-reader-test--add (claude-reader-test--reply "a5" "a4" "more"))
+    (should (eobp))))
+
+(ert-deftest claude-reader-test-all-turns-fold ()
+  (claude-reader-test--with-turns
+    (let ((open (claude-reader-test--visible)))
+      (goto-char (point-min))
+      (execute-kbd-macro (kbd "TAB"))
+      (goto-char (claude-reader-test--find "reply 2"))
+      ;; Some turns are open: close them too.
+      (execute-kbd-macro (kbd "<backtab>"))
+      (should (equal (claude-reader-test--visible) claude-reader-test--closed-turns))
+      (should (= (point) (car (nth 1 claude-reader--prompts))))
+      (execute-kbd-macro (kbd "<backtab>"))
+      (should (equal (claude-reader-test--visible) open)))))
+
+(ert-deftest claude-reader-test-closed-turns-stay ()
+  "New messages, a branch and `g' leave closed turns closed."
+  (claude-reader-test--with-turns
+    (claude-reader-toggle-turns)
+    (claude-reader-test--add (claude-reader-test--reply "a5" "a4" "more"))
+    (should (equal (claude-reader-test--visible) claude-reader-test--closed-turns))
+    (claude-reader-refresh)
+    (should (equal (claude-reader-test--visible) claude-reader-test--closed-turns))
+    (claude-reader-test--add (claude-reader-test--prompt "u4" "a4" "branch")
+                             (claude-reader-test--reply "a6" "u4" "reply 4"))
+    (should (equal (claude-reader-test--visible)
+                   (concat claude-reader-test--closed-turns
+                           "\n\n❯ 2026-01-01 10:00\nbranch\n\nreply 4\n")))))
+
+(ert-deftest claude-reader-test-closed-turn-hides-tool-calls ()
+  "A tool call opened, or opened and closed, stays in its turn."
+  (claude-reader-test--with-turns
+    (claude-reader-test--add
+     (claude-reader-test--call "a5" "a4" "t2" '((command . "pwd")))
+     (claude-reader-test--reply "a6" "a5" "last"))
+    (dolist (times '(1 2))
+      (dolist (call '("Bash: ls" "Bash: pwd"))
+        (goto-char (claude-reader-test--find call))
+        (dotimes (_ times)
+          (claude-reader-toggle-fold)))
+      (claude-reader-toggle-turns)
+      (should (equal (claude-reader-test--visible) claude-reader-test--closed-turns))
+      (claude-reader-toggle-turns))))
+
+(ert-deftest claude-reader-test-closed-turn-without-reply ()
+  "Its fold survives when an event removes the ✓ line right after the prompt."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "ask" "10:00:00"))
+    (let ((inhibit-read-only t))
+      (claude-reader--insert-part "d1" 'done :time "2026-01-01T10:01:00.000Z"))
+    (claude-reader-toggle-turns)
+    (claude-reader-test--add (claude-reader-test--event "e1" "u1" "it ended" "10:02:00"))
+    (should-not (claude-reader-test--shown-p "✓"))
+    (should (claude-reader-test--shown-p "it ended"))
+    (should (equal (claude-reader-test--visible) "❯ 2026-01-01 10:00 …\nask"))))
+
+(ert-deftest claude-reader-test-search-opens-turn ()
+  (claude-reader-test--with-turns
+    (claude-reader-toggle-turns)
+    (goto-char (point-min))
+    (execute-kbd-macro (kbd "C-s r e p l y SPC 2 RET"))
+    (should (string-search "\nreply 2\n" (claude-reader-test--visible)))
+    (should-not (string-search "reply 3" (claude-reader-test--visible)))
+    (dolist (words '(("reply") ("absent")))
+      (claude-reader-toggle-turns)
+      (claude-reader-goto-message "a4" words)
+      (should (string-search "\nreply 3\n" (claude-reader-test--visible)))
+      (should-not (string-search "reply 2" (claude-reader-test--visible))))))
+
+(ert-deftest claude-reader-test-closed-turns-in-following-window ()
+  "A window at the end shows the prompts, not the closed text."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "ask")
+       (claude-reader-test--reply "a1" "u1" (claude-reader-test--lines 100)))
+    (goto-char (point-max))
+    (recenter -1)
+    (let ((other (split-window)))
+      (set-window-point other (point-max))
+      (with-selected-window other (recenter -1))
+      (claude-reader-toggle-turns)
+      (dolist (win (list (selected-window) other))
+        (should (= (window-point win) (point-max)))
+        (should-not (invisible-p (window-start win)))))))
+
 (ert-deftest claude-reader-test-click-in-other-window ()
   (claude-reader-test--with-reader
       ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 60)))
@@ -805,7 +955,7 @@ USAGE is an alist of the tokens."
       ((claude-reader-test--prompt "u1" nil (claude-reader-test--lines 30))
        (claude-reader-test--reply "a1" "u1" "https://a.example/"))
     (dolist (keys '("TAB" "C-e TAB"))
-      (dolist (string '("❯" "line 10" "↑ Show less"))
+      (dolist (string '("line 1" "line 10" "↑ Show less"))
         (ert-info ((format "%s on %s" keys string))
           (goto-char (claude-reader-test--find string))
           (execute-kbd-macro (kbd keys))

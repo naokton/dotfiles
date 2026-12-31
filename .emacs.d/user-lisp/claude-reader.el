@@ -155,12 +155,14 @@ It is prompt, text, tool, event, done, interrupted or nil.")
 (defvar-local claude-reader--working nil
   "Non-nil from a prompt until the turn that ends its work.")
 (defvar-local claude-reader--prompts nil
-  "The prompts in the buffer, the last first, as (START TITLE TIME) lists.
-START is a marker, TITLE the start of the prompt's text, and TIME the Lisp
-time it was sent, or nil.")
-(defvar-local claude-reader--unfolded nil
-  "What to keep open when the transcript is redrawn.
-These are the uuids of unfolded entries and the ids of tool calls.")
+  "The prompts in the buffer, the last first, as (START TITLE TIME TURN) lists.
+START is a marker, TITLE the start of the prompt's text, TIME the Lisp
+time it was sent, or nil, and TURN the fold that hides what follows the
+prompt, up to the next one.")
+(defvar-local claude-reader--toggled nil
+  "What to keep open, or closed, when the transcript is redrawn.
+Each element is the id of an open tool call, the uuid of an open prompt or
+report, or (turn . UUID) for a closed turn.")
 (defvar-local claude-reader--width nil
   "The width in columns that tables are fitted in, or nil before one is known.")
 (defvar-local claude-reader--mode-line-info nil
@@ -195,6 +197,7 @@ In the first work, it is what Claude read to write the first reply.")
   "p" #'claude-reader-previous-prompt
   "q" #'quit-window
   "TAB" #'claude-reader-toggle-fold
+  "<backtab>" #'claude-reader-toggle-turns
   "<remap> <forward-button>" #'claude-reader-next-button
   "<remap> <backward-button>" #'claude-reader-previous-button)
 
@@ -236,6 +239,12 @@ PREFIX is nil in a code block, where the line's own indent is used."
   ;; The text is generated; undo would only keep copies of it.
   (buffer-disable-undo)
   (visual-line-mode 1)
+  ;; Disable folding by heading.  Such a fold would not stop at the next
+  ;; prompt, because prompts are not headings.
+  (outline-minor-mode -1)
+  ;; Skip folded lines in `next-logical-line'.
+  ;; Turning `outline-minor-mode' off has set this to nil.
+  (setq-local line-move-ignore-invisible t)
   ;; Wrap Japanese text between characters, not only at spaces.
   (setq-local word-wrap-by-category t)
   ;; font-lock manages `display' and `invisible', and would remove them.
@@ -1319,7 +1328,8 @@ the reader, the narrowest counts."
 
 (defvar-keymap claude-reader-fold-button-map
   :parent button-map
-  "TAB" #'claude-reader-toggle-fold)
+  "TAB" #'claude-reader-toggle-fold
+  "<backtab>" #'claude-reader-toggle-turns)
 
 (defun claude-reader--fold-start (beg end)
   "Return where to fold the text from BEG to END, and how many lines that hides.
@@ -1362,34 +1372,44 @@ known yet when the first prompts are inserted."
                   end)))
 
 (defun claude-reader--set-fold (fold folded)
-  (let ((uuid (overlay-get fold 'claude-reader-fold-uuid)))
+  (let ((id (overlay-get fold 'claude-reader-fold-id)))
     (overlay-put fold 'invisible folded)
     (overlay-put (overlay-get fold 'claude-reader-button) 'display
                  (and folded (overlay-get fold 'claude-reader-label)))
-    (setq claude-reader--unfolded (delete uuid claude-reader--unfolded))
+    (setq claude-reader--toggled (delete id claude-reader--toggled))
+    ;; Record only what differs from the fold's initial state.
+    (when (eq folded (overlay-get fold 'claude-reader-open))
+      (push id claude-reader--toggled))
     (unless folded
       ;; `visual-wrap-prefix-mode' finds no indent for a list in hidden text.
-      (jit-lock-refontify (overlay-start fold) (overlay-end fold))
-      (push uuid claude-reader--unfolded))))
+      (jit-lock-refontify (overlay-start fold) (overlay-end fold)))))
 
-(defun claude-reader--make-fold (start end button label uuid)
-  "Return a new fold of the transcript entry UUID from START to END.
-Its BUTTON shows LABEL, if non-nil, while it is folded."
-  (let ((fold (make-overlay start end)))
+(defun claude-reader--make-fold (start end button label id &optional open)
+  "Return a new fold from START to END, folded at first unless OPEN.
+Its BUTTON shows LABEL, if non-nil, while it is folded.  ID, such as
+the uuid of its transcript entry, is what `claude-reader--toggled' keeps.
+An OPEN fold takes in text inserted at its end."
+  (let ((fold (make-overlay start end nil nil open)))
     (overlay-put fold 'claude-reader-button button)
     (overlay-put fold 'claude-reader-label label)
-    ;; Not `claude-reader-uuid', which marks the text to search.
-    (overlay-put fold 'claude-reader-fold-uuid uuid)
+    (overlay-put fold 'claude-reader-fold-id id)
+    (overlay-put fold 'claude-reader-open open)
     (overlay-put fold 'isearch-open-invisible
                  (lambda (fold) (claude-reader--set-fold fold nil)))
-    (claude-reader--set-fold fold (not (member uuid claude-reader--unfolded)))
+    (claude-reader--set-fold fold (if (member id claude-reader--toggled)
+                                       open
+                                     (not open)))
     fold))
 
-(defun claude-reader--set-fold-part (fold beg)
-  "Make TAB toggle the overlay FOLD from BEG to point."
-  (let ((part (make-overlay beg (point))))
+(defun claude-reader--set-fold-part (fold beg &optional end)
+  "Make TAB toggle the overlay FOLD from BEG to END, or to point."
+  (let ((part (make-overlay beg (or end (point)))))
     (overlay-put part 'claude-reader-fold fold)
     (overlay-put fold 'claude-reader-part part)))
+
+(defun claude-reader--prompt-turn (prompt)
+  "Return the fold of the turn of PROMPT, an element of `claude-reader--prompts'."
+  (nth 3 prompt))
 
 (defun claude-reader--insert-fold-button (&optional text)
   "Insert a button that opens or closes the message or tool call it is in.
@@ -1433,42 +1453,72 @@ It is TEXT in the look of the text around it, or \"Show less\"."
 
 (defun claude-reader--start-windows-at (pos start end)
   "Show POS at the top of the windows that start in the text from START to END.
-That text is being closed."
+That text is being closed.  A window whose point is at the end of the
+buffer shows the end instead."
   (dolist (win (get-buffer-window-list nil nil t))
-    (when (and (<= start (window-start win) end)
-               ;; A window at the end follows new messages.
-               (/= (window-point win) (point-max)))
-      (set-window-start win pos))))
+    (when (<= start (window-start win) end)
+      (if (/= (window-point win) (point-max))
+          (set-window-start win pos)
+        ;; Show the end, as this window follows new messages.
+        (with-selected-window win
+          (recenter -1))))))
+
+(defun claude-reader--close-folds (folds)
+  "Close FOLDS, and move point and the windows out of their text."
+  (dolist (fold folds)
+    (claude-reader--set-fold fold t))
+  ;; Move the windows after all folds are closed, so that none moves to text
+  ;; that the next fold hides.
+  (dolist (fold folds)
+    (let ((start (overlay-start fold))
+          (end (overlay-end fold)))
+      ;; Leave a point at the end there, to follow new messages.
+      (when (and (<= start (point) end) (not (eobp)))
+        (goto-char (overlay-start (overlay-get fold 'claude-reader-button))))
+      (claude-reader--start-windows-at
+       (overlay-start (overlay-get fold 'claude-reader-part)) start end))))
 
 (defun claude-reader--toggle-fold (fold)
-  (let ((folded (not (overlay-get fold 'invisible)))
-        (start (overlay-start fold))
-        (end (overlay-end fold))
-        (button (overlay-get fold 'claude-reader-button)))
-    (claude-reader--set-fold fold folded)
-    (if folded
-        (progn
-          (when (<= start (point) end)
-            (goto-char (overlay-start button)))
-          (claude-reader--start-windows-at
-           (overlay-start (overlay-get fold 'claude-reader-part)) start end))
-      ;; Redisplay would scroll down to a point below the text.
-      (when (<= start (point))
-        (goto-char start)))))
+  (if (not (overlay-get fold 'invisible))
+      (claude-reader--close-folds (list fold))
+    (claude-reader--set-fold fold nil)
+    ;; Redisplay would scroll down to a point below the text.
+    (when (<= (overlay-start fold) (point))
+      (goto-char (overlay-start fold)))))
 
 (defun claude-reader--toggle-at (pos)
-  "Open or close the message or tool call at POS; return nil if there is none."
-  (let ((fold (get-char-property pos 'claude-reader-fold))
-        (call (cdr (get-char-property-and-overlay pos 'claude-reader-call))))
-    (cond (fold (claude-reader--toggle-fold fold) t)
-          (call (claude-reader--toggle-call call) t))))
+  "Open or close the innermost fold or tool call at POS, if there is one."
+  (if-let* ((call (cdr (get-char-property-and-overlay pos 'claude-reader-call))))
+      (claude-reader--toggle-call call)
+    (when-let* ((fold (or (get-char-property pos 'claude-reader-fold)
+                          (claude-reader--prompt-turn
+                           (seq-find (lambda (prompt) (<= (car prompt) pos))
+                                     claude-reader--prompts)))))
+      (claude-reader--toggle-fold fold))))
 
 (defun claude-reader-toggle-fold ()
-  "Fold or unfold the message at point, or open or close the tool call there.
-Elsewhere, cycle the heading at point."
+  "Open or close the innermost thing that point is in.
+That is a tool call, a subagent's report, a long prompt's text or, on the
+line with a prompt's time and everywhere else, the turn."
   (interactive)
-  (unless (claude-reader--toggle-at (point))
-    (markdown-ts-outline-cycle)))
+  (let ((at-end (eobp)))
+    (claude-reader--toggle-at (point))
+    ;; Go on following new messages.
+    (when at-end
+      (goto-char (point-max))
+      (recenter -1))))
+
+(defun claude-reader-toggle-turns ()
+  "Close all turns, which leaves the prompts, or open all if none is open."
+  (interactive)
+  (let* ((turns (mapcar #'claude-reader--prompt-turn claude-reader--prompts))
+         (open (seq-remove (lambda (turn) (overlay-get turn 'invisible)) turns)))
+    (if open
+        (claude-reader--close-folds open)
+      (dolist (turn turns)
+        (claude-reader--set-fold turn nil))
+      ;; Read on from the prompt at point.
+      (recenter (if (eobp) -1 0)))))
 
 ;;; Images
 
@@ -1521,10 +1571,17 @@ Its top edge stays where it is, or goes to the window's top if it is above."
 
 ;;; Inserting parts
 
+(defun claude-reader--delete-text (start end)
+  "Delete the text from START to END, and the overlays that start in it."
+  ;; Not `remove-overlays', which would split a turn's fold.
+  (dolist (ov (overlays-in start end))
+    (when (<= start (overlay-start ov))
+      (delete-overlay ov)))
+  (delete-region start end))
+
 (defun claude-reader--truncate (start)
   "Delete the text from START to the end of the buffer, and its overlays."
-  (remove-overlays start (point-max))
-  (delete-region start (point-max)))
+  (claude-reader--delete-text start (point-max)))
 
 (defun claude-reader--insert-prompt (text images time uuid)
   "Insert the user's prompt TEXT, and IMAGES in place of its [Image #N] labels.
@@ -1533,16 +1590,16 @@ ISO 8601 time it was sent, is shown dimmed above the prompt, as a
 paragraph of its own: a first line of `---' would make it a heading.
 UUID is the transcript entry's.  Record the prompt in
 `claude-reader--prompts'."
-  (let ((labels nil)
-        (beg (point))
-        (time (and time (date-to-time time))))
-    (when time
-      ;; The mark Claude Code's TUI puts before the user's messages.
-      ;; Hide this newline, not the next: in Emacs 31, C-p and scrolling up
-      ;; stop at a rule that follows a hidden newline.
-      (insert "❯ " (format-time-string "%F %H:%M" time)
-              (propertize "\n" 'claude-reader-invisible t) "\n")
-      (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done))
+  (let* ((labels nil)
+         (beg (point))
+         (time (and time (date-to-time time)))
+         ;; The mark Claude Code's TUI puts before the user's messages.
+         (heading (concat "❯" (and time (format-time-string " %F %H:%M" time))))
+         (button (claude-reader--insert-fold-button heading)))
+    ;; Hide this newline, not the next: in Emacs 31, C-p and scrolling up
+    ;; stop at a rule that follows a hidden newline.
+    (insert (propertize "\n" 'claude-reader-invisible t) "\n")
+    (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
     (setq text (string-trim
                 (replace-regexp-in-string
                  "\\[\\(Image #[0-9]+\\)\\]"
@@ -1563,14 +1620,24 @@ UUID is the transcript entry's.  Record the prompt in
       ;; TAB works on the images too.
       (when fold
         (claude-reader--set-fold-part fold beg))
-      (push (list (copy-marker beg)
-                  (truncate-string-to-width
-                   (if (string-empty-p text)
-                       (string-join labels " ")
-                     (string-clean-whitespace text))
-                   claude-reader-toc-width nil nil "…")
-                  time)
-            claude-reader--prompts))))
+      ;; Start the fold at the prompt's last newline, so that it is never
+      ;; empty.  `claude-reader--truncate' would delete an empty one along with
+      ;; the text after it.
+      (let ((turn (claude-reader--make-fold (1- (point)) (point) button
+                                            (concat heading " …")
+                                            (cons 'turn uuid) t)))
+        ;; Make TAB on the line with the time toggle the turn, not the long
+        ;; prompt.  This overlay is inside the prompt's, and the inner one wins.
+        (claude-reader--set-fold-part turn beg text-start)
+        (push (list (copy-marker beg)
+                    (truncate-string-to-width
+                     (if (string-empty-p text)
+                         (string-join labels " ")
+                       (string-clean-whitespace text))
+                     claude-reader-toc-width nil nil "…")
+                    time
+                    turn)
+              claude-reader--prompts)))))
 
 (defun claude-reader--end-plain-line (beg)
   (put-text-property beg (point) 'claude-reader-plain t)
@@ -1612,7 +1679,7 @@ UUID is the transcript entry's.  Record the prompt in
     (claude-reader--end-plain-line beg)
     (let ((call (make-overlay beg (point) nil t)))
       (overlay-put call 'claude-reader-call block)
-      (when (member (alist-get 'id block) claude-reader--unfolded)
+      (when (member (alist-get 'id block) claude-reader--toggled)
         (claude-reader--toggle-call call)))))
 
 (defun claude-reader--insert-verbatim (label text)
@@ -1669,14 +1736,13 @@ CALL covers them while they are shown."
          (start (save-excursion (goto-char beg) (pos-bol 2)))
          (block (overlay-get call 'claude-reader-call))
          (id (alist-get 'id block)))
-    (setq claude-reader--unfolded (delete id claude-reader--unfolded))
+    (setq claude-reader--toggled (delete id claude-reader--toggled))
     (if (< start end)
         (progn
           (when (and (<= start (point)) (< (point) end))
             (goto-char beg))
           (claude-reader--start-windows-at beg start (1- end))
-          (remove-overlays start end)
-          (delete-region start end))
+          (claude-reader--delete-text start end))
       (save-excursion
         (goto-char start)
         (claude-reader--insert-call block)
@@ -1684,7 +1750,7 @@ CALL covers them while they are shown."
         (claude-reader--insert-fold-button)
         (insert "\n")
         (move-overlay call beg (point))
-        (push id claude-reader--unfolded)))))
+        (push id claude-reader--toggled)))))
 
 (defun claude-reader--finished (id type)
   "Return the line that says the subagent ID, of TYPE, finished."
@@ -1788,7 +1854,10 @@ The rest is as `claude-reader--entry-parts' says."
   (cond ((bobp))
         ((eq kind 'prompt)
          ;; Only an empty line ends an HTML block such as <div>.
-         (insert "\n\n")
+         (let ((end (point)))
+           (insert "\n\n")
+           (when-let* ((turn (claude-reader--prompt-turn (car claude-reader--prompts))))
+             (move-overlay turn (overlay-start turn) end)))
          (overlay-put (make-overlay (1- (point)) (point))
                       'face 'claude-reader-rule))
         ((not (and (eq kind 'tool) (eq claude-reader--last-kind 'tool)))
@@ -2242,10 +2311,12 @@ Return nil if the reader does not show the message."
               (end (prop-match-end match)))
     (let ((case-fold-search (claude-reader--ignore-case-p words)))
       (goto-char (prop-match-beginning match))
-      (when (re-search-forward (regexp-opt words) end t)
-        (when-let* ((fold (claude-reader--closed-fold (1- (match-end 0)))))
-          (claude-reader--set-fold fold nil))
-        (goto-char (match-beginning 0)))
+      (let* ((found (re-search-forward (regexp-opt words) end t))
+             (fold (claude-reader--closed-fold (if found (1- found) (point)))))
+        (when found
+          (goto-char (match-beginning 0)))
+        (when fold
+          (claude-reader--set-fold fold nil)))
       (recenter)
       t)))
 
