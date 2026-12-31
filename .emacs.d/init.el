@@ -1,5 +1,5 @@
 ;; -*- lexical-binding: t; -*-
-;; Collect garbage less often, during startup too.  lsp-mode also recommends this:
+;; Collect garbage less often, as lsp-mode recommends:
 ;; https://emacs-lsp.github.io/lsp-mode/page/performance/
 (setq gc-cons-threshold (* 100 1024 1024))
 
