@@ -2130,6 +2130,14 @@ A limit that was reset since it was saved is left out, as out of date."
     (setq default-directory
           (claude-reader--agent-directory claude-reader--agent-id))))
 
+(defun claude-reader--scroll-to-end (window)
+  "If point is at the end but not visible in WINDOW, show it at the bottom.
+Redisplay can show it at the top instead, above an empty window, when
+tall images precede it."
+  (with-selected-window window
+    (when (and (eobp) (not (pos-visible-in-window-p)))
+      (recenter -1))))
+
 (defun claude-reader--call-keeping-windows (function)
   "Call FUNCTION, which changes the text, and keep the windows where they are.
 Those whose point is at the end show the new end."
@@ -2143,7 +2151,8 @@ Those whose point is at the end show the new end."
       ;; the start alone, and show the end.
       (when (<= point (point-max))
         (set-window-start win start t))
-      (set-window-point win (if following (point-max) (min point (point-max)))))))
+      (set-window-point win (if following (point-max) (min point (point-max))))
+      (claude-reader--scroll-to-end win))))
 
 (defun claude-reader--append-new (size)
   "Append the transcript lines written since the last read, up to byte SIZE.
@@ -2294,6 +2303,8 @@ If AGAIN is non-nil, read the whole transcript again."
   (redisplay)
   ;; At the end, the window follows new messages.
   (goto-char (point-max))
+  ;; Not left to redisplay: see `claude-reader--scroll-to-end'.
+  (recenter -1)
   (unless claude-reader--timer
     (setq claude-reader--timer
           (run-with-timer claude-reader-interval claude-reader-interval
