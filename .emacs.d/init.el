@@ -1,4 +1,8 @@
 ;; -*- lexical-binding: t; -*-
+;; Collect garbage less often, as lsp-mode recommends:
+;; https://emacs-lsp.github.io/lsp-mode/page/performance/
+(setq gc-cons-threshold (* 100 1024 1024))
+
 ;;;;----------------------------------------------------------------
 ;;;; leaf.el setup
 ;;;;----------------------------------------------------------------
@@ -903,7 +907,6 @@ uv run env -0 2>/dev/null")))
   :setq
   ;; performance https://emacs-lsp.github.io/lsp-mode/page/performance/
   `(read-process-output-max . ,(* 3 1024 1024))
-  `(gc-cons-threshold . ,(* 100 1024 1024))
 
   :config
   (defun my/deno-or-js-lsp ()
