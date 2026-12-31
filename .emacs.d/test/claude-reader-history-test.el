@@ -207,6 +207,34 @@ NAME is relative to the projects directory."
       (funcall state 'return nil)
       (should-not (buffer-live-p (car shown))))))
 
+(ert-deftest claude-reader-history-test-find ()
+  "A part of an id finds its sessions, not one that has it only in the title."
+  (claude-reader-history-test--with-files
+      (append (mapcar (lambda (id)
+                        (list (format "-w/%s.jsonl" id)
+                              (claude-reader-history-test--directory "/w")
+                              (claude-reader-history-test--line
+                               '(type . "custom-title") '(customTitle . "12ab"))))
+                      '("12ab" "34ab" "56cd"))
+              ;; Neither is in the list of sessions.
+              (list (list "-w/78ef.jsonl"
+                          (claude-reader-history-test--line '(type . "mode")))
+                    (list "-w/agent-90ef.jsonl"
+                          (claude-reader-history-test--directory "/w"))))
+    (cl-letf* (((symbol-function 'consult--tofu-append) (lambda (line _) line))
+               (files (directory-files
+                       (expand-file-name "-w" (claude-reader-history--root)) t "jsonl"))
+               (find (lambda (input)
+                       (sort (mapcar (lambda (line) (substring line 0 4))
+                                     (claude-reader-history--find files input))))))
+      (should (equal (funcall find "ab ") '("12ab" "34ab")))
+      (should (equal (funcall find "56cd") '("56cd")))
+      (dolist (input '("ef" "[a" " "))
+        (should-not (funcall find input)))
+      (let ((line (car (claude-reader-history--find files "2a"))))
+        (should (equal (text-property-any 0 4 'face 'match line) 1))
+        (should-not (text-property-any 3 (length line) 'face 'match line))))))
+
 (ert-deftest claude-reader-history-test-search-messages-only ()
   "Only what the user and Claude wrote matches, with all the words."
   (claude-reader-history-test--with-files

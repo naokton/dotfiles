@@ -31,6 +31,7 @@
 
 (defvar claude-reader-history--list-history nil)
 (defvar claude-reader-history--search-history nil)
+(defvar claude-reader-history--id-history nil)
 
 (defvar claude-reader-history--shown nil
   "During a search, a hash table from transcripts to those of shown uuids.")
@@ -72,13 +73,14 @@
 
 ;;; Sessions
 
-(defun claude-reader-history--titles ()
+(defun claude-reader-history--titles (files)
   "Return a hash table from transcripts to titles.
-The titles are as `claude-reader--newer-title' returns them."
+Read only the transcripts FILES, or all if nil.  The titles are as
+`claude-reader--newer-title' returns them."
   (let ((titles (make-hash-table :test #'equal)))
     (with-temp-buffer
       (claude-reader-history--rg
-       nil "--regexp=^\\{\"type\":\"(custom-title|ai-title|last-prompt)\"")
+       files "--regexp=^\\{\"type\":\"(custom-title|ai-title|last-prompt)\"")
       ;; A long session has hundreds of titles, slow to parse.  From the newest,
       ;; only an entry of a higher rank can replace the title already found.
       (unless (bobp)
@@ -92,12 +94,13 @@ The titles are as `claude-reader--newer-title' returns them."
            (puthash file (claude-reader--newer-title title entry) titles)))))
     titles))
 
-(defun claude-reader-history--directories ()
-  "Return a hash table from transcripts to the directory each started in."
+(defun claude-reader-history--directories (files)
+  "Return a hash table from transcripts to the directory each started in.
+Read only the transcripts FILES, or all if nil."
   (let ((directories (make-hash-table :test #'equal)))
     (with-temp-buffer
       (claude-reader-history--rg
-       nil "--max-count=1" "--only-matching" "--regexp=\"cwd\":\"([^\"\\\\\\x00]|\\\\.)*\"")
+       files "--max-count=1" "--only-matching" "--regexp=\"cwd\":\"([^\"\\\\\\x00]|\\\\.)*\"")
       (claude-reader-history--each-line
        (lambda (file)
          (unless (gethash file directories)
@@ -134,10 +137,12 @@ none.  Both are nil if there is no such message."
                   total (cdr (claude-reader--entry-context entry)))))))
     (cons time total)))
 
-(defun claude-reader-history--sessions ()
-  "Return the sessions, newest first, as plists.
-Each has :file, :time, :title, :directory and :context, its total tokens or nil."
-  (let ((titles (claude-reader-history--titles))
+(defun claude-reader-history--sessions (&optional files)
+  "Return the sessions of the transcripts FILES, or all if nil, newest first.
+Each is a plist with :file, :time, :title, :directory and :context, its total
+tokens or nil.  If there are none, return nil, or signal an error if FILES is
+nil."
+  (let ((titles (claude-reader-history--titles files))
         (sessions nil))
     (maphash
      (lambda (file directory)
@@ -158,10 +163,10 @@ Each has :file, :time, :title, :directory and :context, its total tokens or nil.
                        :directory directory
                        :context total)
                  sessions))))
-     (claude-reader-history--directories))
+     (claude-reader-history--directories files))
     (or (sort sessions :key (lambda (session) (plist-get session :time))
               :lessp #'time-less-p :reverse t)
-        (user-error "No sessions found"))))
+        (unless files (user-error "No sessions found")))))
 
 (defun claude-reader-history--time (session)
   (format-time-string "%Y-%m-%d %H:%M" (plist-get session :time)))
@@ -354,32 +359,76 @@ Each has :file, :time, :title, :directory and :context, its total tokens or nil.
 
 ;;; Commands
 
+(defun claude-reader-history--candidates (sessions &optional id)
+  "Return the lines of SESSIONS for Consult.
+With ID, a part of their ids, also show the ids, with ID highlighted."
+  (let ((width (min 24 (apply #'max 0 (mapcar (lambda (session)
+                                                (string-width
+                                                 (claude-reader-history--project session)))
+                                              sessions)))))
+    (seq-map-indexed
+     (lambda (session i)
+       (consult--tofu-append
+        (propertize
+         (concat (and id
+                      (concat (string-replace
+                               id (propertize id 'face 'match)
+                               (file-name-base (plist-get session :file)))
+                              "  "))
+                 (claude-reader-history--session-line session width))
+         'consult--candidate session)
+        i))
+     sessions)))
+
+(defun claude-reader-history--find (files input)
+  "Return candidates for those of the transcripts FILES whose ids contain INPUT.
+Ignore whitespace around INPUT."
+  (when-let* ((id (string-trim input))
+              ((not (string-empty-p id)))
+              (found (seq-filter (lambda (file)
+                                   (string-search id (file-name-base file)))
+                                 files)))
+    (claude-reader-history--candidates (claude-reader-history--sessions found) id)))
+
+(defun claude-reader-history--choose (collection &rest options)
+  "Choose a session from COLLECTION with previews, and show it in a reader.
+OPTIONS are more options for `consult--read'."
+  (claude-reader-history--open
+   (apply #'consult--read collection
+          :lookup #'claude-reader-history--lookup
+          :state (claude-reader-history--state)
+          :preview-key '(:debounce 0.3 any)
+          :require-match t
+          :sort nil
+          options)))
+
 ;;;###autoload
 (defun claude-reader-history ()
   "Choose a Claude Code session of any project, and show it in a reader."
   (interactive)
   (require 'consult)
-  (let* ((sessions (claude-reader-history--sessions))
-         (width (min 24 (apply #'max (mapcar (lambda (session)
-                                               (string-width
-                                                (claude-reader-history--project session)))
-                                             sessions)))))
-    (claude-reader-history--open
-     (consult--read
-      (seq-map-indexed
-       (lambda (session i)
-         (consult--tofu-append
-          (propertize (claude-reader-history--session-line session width)
-                      'consult--candidate session)
-          i))
-       sessions)
-      :prompt "Session: "
-      :lookup #'claude-reader-history--lookup
-      :state (claude-reader-history--state)
-      :preview-key '(:debounce 0.3 any)
-      :history 'claude-reader-history--list-history
-      :require-match t
-      :sort nil))))
+  (claude-reader-history--choose
+   (claude-reader-history--candidates (claude-reader-history--sessions))
+   :prompt "Session: "
+   :history 'claude-reader-history--list-history))
+
+;;;###autoload
+(defun claude-reader-find-session ()
+  "Choose a Claude Code session of any project by its id, and show it in a reader.
+Any part of the id, of two characters or more, finds it.
+\\<minibuffer-local-map>\\[next-history-element] inserts the id at point, if any."
+  (interactive)
+  (require 'consult)
+  (let ((files (file-expand-wildcards
+                (expand-file-name "*/*.jsonl" (claude-reader-history--root)))))
+    (claude-reader-history--choose
+     (consult--dynamic-collection
+         ;; With `apply-partially', Consult would also pass a callback.
+         (lambda (input) (claude-reader-history--find files input))
+       :min-input 2)
+     :prompt "Session id: "
+     :history '(:input claude-reader-history--id-history)
+     :add-history (thing-at-point 'uuid))))
 
 ;;;###autoload
 (defun claude-reader-history-search ()
