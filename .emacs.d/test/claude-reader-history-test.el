@@ -88,6 +88,22 @@ NAME is relative to the projects directory."
                    '(("new" "two lines" "2026-01-03 10:00:00")
                      ("old" "名前" "2026-01-02 10:00:00"))))))
 
+(ert-deftest claude-reader-history-test-empty-title ()
+  "An empty title, which Claude Code also writes, does not hide an earlier one."
+  (claude-reader-history-test--with-files
+      (list (list "-w/1.jsonl"
+                  (claude-reader-history-test--directory "/w")
+                  (claude-reader-history-test--line
+                   '(type . "custom-title") '(customTitle . "older"))
+                  (claude-reader-history-test--line
+                   '(type . "custom-title") '(customTitle . "newer"))
+                  (claude-reader-history-test--line
+                   '(type . "custom-title") '(customTitle . ""))
+                  (claude-reader-history-test--line
+                   '(type . "last-prompt") '(lastPrompt . "prompt"))))
+    (should (equal (plist-get (car (claude-reader-history--sessions)) :title)
+                   "newer"))))
+
 (ert-deftest claude-reader-history-test-context ()
   "A session's context is the one at Claude's last message that has it."
   (claude-reader-history-test--with-files

@@ -73,11 +73,17 @@ The titles are as `claude-reader--newer-title' returns them."
     (with-temp-buffer
       (claude-reader-history--rg
        nil "--regexp=^\\{\"type\":\"(custom-title|ai-title|last-prompt)\"")
+      ;; A long session has hundreds of titles, slow to parse.  From the newest,
+      ;; only an entry of a higher rank can replace the title already found.
+      (unless (bobp)
+        (reverse-region (point-min) (point-max)))
       (claude-reader-history--each-line
        (lambda (file)
-         (when-let* ((entry (ignore-errors (claude-reader--parse-entry))))
-           (puthash file (claude-reader--newer-title (gethash file titles) entry)
-                    titles)))))
+         (when-let* (((looking-at "{\"type\":\"\\([^\"]+\\)\""))
+                     (title (gethash file titles '(0)))
+                     ((> (claude-reader--title-rank (match-string 1)) (car title)))
+                     (entry (ignore-errors (claude-reader--parse-entry))))
+           (puthash file (claude-reader--newer-title title entry) titles)))))
     titles))
 
 (defun claude-reader-history--directories ()
