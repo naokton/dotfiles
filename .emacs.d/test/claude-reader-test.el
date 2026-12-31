@@ -198,6 +198,23 @@ USAGE is an alist of the tokens."
                          "| x         | abcdefghi |\n"
                          "|           | jkl       |"))))
 
+(ert-deftest claude-reader-test-table-lines ()
+  "The rows of dashes are displayed as lines from the first column to the last."
+  (let ((lines (split-string (claude-reader--markdown-block
+                              "| a | b |\n|---|--:|\n| one two three | x |\n| y | z |" 18)
+                             "\n")))
+    (pcase-dolist (`(,dashes ,char) '(("| ---" ?═) ("| - -" ?─)))
+      (let* ((line (seq-find (lambda (line) (string-prefix-p dashes line)) lines))
+             (shown (get-text-property 1 'claude-reader-display line)))
+        ;; Not shown as a space, at which a wide line would wrap.
+        (should (equal (get-text-property 0 'claude-reader-display line)
+                       '(space :width (1 . width))))
+        (should (equal (substring-no-properties shown)
+                       (make-string (- (length line) 2) char)))
+        (should (eq (get-text-property 0 'face shown) 'claude-reader-table-rule))
+        ;; One string for the rest of the row.
+        (should-not (next-single-property-change 1 'claude-reader-display line))))))
+
 (ert-deftest claude-reader-test-table-wrapped-by-displayed-width ()
   "Cells are wrapped by the width that CJK characters are displayed in."
   (cl-letf (((symbol-function 'claude-reader--text-size)
@@ -282,13 +299,15 @@ USAGE is an alist of the tokens."
       (should (looking-at-p "answer"))
       (should (get-text-property (point-min) 'claude-reader-uuid))
       (should (eq (char-after (caar claude-reader--prompts)) ?❯))
-      ;; Only padding is stretched, and it is after font-lock too.
+      ;; Only padding and the first pipe of a row of dashes are stretched,
+      ;; and font-lock does not change that.
       (font-lock-ensure)
       (let ((stretched 0))
         (dolist (pos (number-sequence (point-min) (1- (point-max))))
           (when (eq (car-safe (get-char-property pos 'display)) 'space)
             (setq stretched (1+ stretched))
-            (should (memq (char-after pos) '(?\s ?\u00a0)))))
+            (should (or (memq (char-after pos) '(?\s ?\u00a0))
+                        (save-excursion (goto-char pos) (looking-at-p "^| -"))))))
         (should (> stretched 0)))
       (setq width 100)
       (claude-reader--wrap-tables (selected-window))
@@ -329,7 +348,7 @@ USAGE is an alist of the tokens."
         (should-not (get-text-property pos 'invisible))
         (should-not (button-at pos))
         (when (eq (char-after pos) ?|)
-          (should (equal (get-char-property pos 'display) "│")))))
+          (should (equal (get-char-property pos 'display) " ")))))
     (should-not (get-text-property (claude-reader-test--find "*") 'invisible))
     (should-not (memq 'markdown-ts-table-header
                       (ensure-list (get-text-property

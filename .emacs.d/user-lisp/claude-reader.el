@@ -115,6 +115,9 @@ They are the time above a prompt and the line that ends a turn.")
   '((t :inherit markdown-ts-thematic-break :overline t :extend t))
   "Face for the empty line whose top edge is the rule above a prompt.")
 
+(defface claude-reader-table-rule '((t :inherit shadow))
+  "Face for the lines below a table's header and between its rows.")
+
 (defface claude-reader-image '((t :box (:line-width 1 :color "gray60")))
   "Face for the images the user pasted; its box draws their border.")
 
@@ -697,8 +700,8 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
 ;; A CJK font's lines are often taller than the others, which would make the
 ;; rows uneven, so its characters are displayed smaller, as agent-shell does,
 ;; and cells are wrapped and padded by the width they have then.
-;; The pipes, and the dashes below the header, are displayed as box-drawing
-;; characters, which join into lines when the rows are even.
+;; Pipes are displayed as spaces, and rows of dashes as lines.  The text keeps
+;; both, so a copied table is still Markdown.
 ;;
 ;; The markdown grammar has no inline markup in cells, so the mode would
 ;; show the source of a link in one.
@@ -845,7 +848,7 @@ no-break space, displayed as padding too."
                                   'claude-reader-display '(space :align-to (3 . width))))
           aligns nil))
   (let ((wrapped (seq-mapn #'claude-reader--wrap-cell cells widths))
-        (pipe (propertize "|" 'claude-reader-display "│")))
+        (pipe (propertize "|" 'claude-reader-display " ")))
     (mapconcat
      (lambda (n)
        (let ((column 2))
@@ -863,13 +866,28 @@ no-break space, displayed as padding too."
      (number-sequence 0 (1- (apply #'max (mapcar #'length wrapped))))
      "\n")))
 
-(defun claude-reader--table-rule (widths chars)
-  ;; With spaces, or the parser takes the row above for a header.
-  (claude-reader--format-row
-   (mapcar (lambda (width)
-             (string-join (make-list (/ (1+ width) 2) "-") " "))
-           widths)
-   widths chars))
+(defun claude-reader--draw-rule (row widths char)
+  "Return the table row ROW displayed as a line of CHAR across the column WIDTHS."
+  (concat
+   ;; Stretched, not shown as a space: a line wider than the window would wrap
+   ;; there, leaving an empty line above.
+   (propertize (substring row 0 1) 'claude-reader-display '(space :width (1 . width)))
+   (propertize (substring row 1) 'claude-reader-display
+               (propertize
+                ;; Two spaces and a pipe per column, but the last pipe.
+                (make-string (+ (apply #'+ widths) (* 3 (length widths)) -1) char)
+                'face 'claude-reader-table-rule))))
+
+(defun claude-reader--row-rule (widths chars)
+  "Return the dashes between the rows of a wrapped table, displayed as a line."
+  (claude-reader--draw-rule
+   ;; With spaces, or the parser takes the row above for a header.
+   (claude-reader--format-row
+    (mapcar (lambda (width)
+              (string-join (make-list (/ (1+ width) 2) "-") " "))
+            widths)
+    widths chars)
+   widths ?─))
 
 (defun claude-reader--height (scale)
   ;; A bare number would be relative to the default face, which
@@ -897,18 +915,11 @@ no-break space, displayed as padding too."
 
 (defun claude-reader--header-rule (widths chars aligns)
   "Return the dashes below a table's header, displayed as a line."
-  (let ((draw (lambda (text line)
-                (propertize text 'claude-reader-display line))))
-    (concat (funcall draw "|" "├")
-            (string-join
-             (seq-mapn (lambda (width chars align)
-                         (funcall draw
-                                  (concat " " (markdown-ts--table-make-aligner chars align)
-                                          " ")
-                                  (make-string (+ 2 width) ?─)))
-                       widths chars aligns)
-             (funcall draw "|" "┼"))
-            (funcall draw "|" "┤"))))
+  (claude-reader--draw-rule
+   (concat "| "
+           (string-join (seq-mapn #'markdown-ts--table-make-aligner chars aligns) " | ")
+           " |")
+   widths ?═))
 
 (defun claude-reader--fontify-table-headers (limit)
   "Put the header faces on the table headers from point to LIMIT, for font-lock."
@@ -957,7 +968,7 @@ WIDTH is in columns of the unscaled font."
                        (claude-reader--format-row row widths chars aligns)))
          (body (mapcar format-row (cddr rows)))
          (rule (and (seq-some (lambda (row) (string-search "\n" row)) body)
-                    (concat (claude-reader--table-rule widths chars) "\n")))
+                    (concat (claude-reader--row-rule widths chars) "\n")))
          (header (concat (propertize (funcall format-row (car rows))
                                      'claude-reader-table-header t)
                          "\n" (claude-reader--header-rule widths chars aligns)))
