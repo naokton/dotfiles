@@ -814,14 +814,38 @@ USAGE is an alist of the tokens."
 
 (ert-deftest claude-reader-test-headings-do-not-fold ()
   (claude-reader-test--with-turns
+    (should-not outline-minor-mode)
+    ;; Moving between them still works.
+    (goto-char (point-min))
+    (execute-kbd-macro (kbd "C-c C-n C-c C-n"))
+    (should (looking-at-p "# Two"))))
+
+(ert-deftest claude-reader-test-tab-in-turn-closes-it ()
+  (claude-reader-test--with-turns
     (let ((open (claude-reader-test--visible)))
-      (goto-char (claude-reader-test--find "# Two"))
+      (dolist (string '("first" "# Two" "body 2"))
+        (goto-char (claude-reader-test--find string))
+        (execute-kbd-macro (kbd "TAB"))
+        (should (string-prefix-p "❯ 2026-01-01 10:00 …\nfirst\n\n❯ 2026-01-01 10:00\nline 1\n"
+                                 (claude-reader-test--visible)))
+        (should (member (pos-bol) (list (point-min) (claude-reader-test--find "first"))))
+        (execute-kbd-macro (kbd "TAB"))
+        (should (equal (claude-reader-test--visible) open)))
+      ;; What is inside a turn closes alone.
+      (goto-char (claude-reader-test--find "Bash: ls"))
       (execute-kbd-macro (kbd "TAB"))
-      (should (equal (claude-reader-test--visible) open))
-      ;; Moving between them still works.
-      (goto-char (point-min))
-      (execute-kbd-macro (kbd "C-c C-n C-c C-n"))
-      (should (looking-at-p "# Two")))))
+      (goto-char (claude-reader-test--find "output 1"))
+      (execute-kbd-macro (kbd "TAB"))
+      (should (equal (claude-reader-test--visible) open)))))
+
+(ert-deftest claude-reader-test-tab-at-end-keeps-following ()
+  (claude-reader-test--with-turns
+    (goto-char (point-max))
+    (dotimes (_ 2)
+      (execute-kbd-macro (kbd "TAB"))
+      (should (eobp)))
+    (claude-reader-test--add (claude-reader-test--reply "a5" "a4" "more"))
+    (should (eobp))))
 
 (ert-deftest claude-reader-test-all-turns-fold ()
   (claude-reader-test--with-turns

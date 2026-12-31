@@ -1453,7 +1453,8 @@ It is TEXT in the look of the text around it, or \"Show less\"."
 
 (defun claude-reader--start-windows-at (pos start end)
   "Show POS at the top of the windows that start in the text from START to END.
-That text is being closed."
+That text is being closed.  A window whose point is at the end of the
+buffer shows the end instead."
   (dolist (win (get-buffer-window-list nil nil t))
     (when (<= start (window-start win) end)
       (if (/= (window-point win) (point-max))
@@ -1486,18 +1487,26 @@ That text is being closed."
       (goto-char (overlay-start fold)))))
 
 (defun claude-reader--toggle-at (pos)
-  "Open or close the fold or tool call at POS, if there is one."
-  (let ((fold (get-char-property pos 'claude-reader-fold))
-        (call (cdr (get-char-property-and-overlay pos 'claude-reader-call))))
-    (cond (fold (claude-reader--toggle-fold fold))
-          (call (claude-reader--toggle-call call)))))
+  "Open or close the innermost fold or tool call at POS, if there is one."
+  (if-let* ((call (cdr (get-char-property-and-overlay pos 'claude-reader-call))))
+      (claude-reader--toggle-call call)
+    (when-let* ((fold (or (get-char-property pos 'claude-reader-fold)
+                          (claude-reader--prompt-turn
+                           (seq-find (lambda (prompt) (<= (car prompt) pos))
+                                     claude-reader--prompts)))))
+      (claude-reader--toggle-fold fold))))
 
 (defun claude-reader-toggle-fold ()
-  "Open or close what point is on.
-That is the turn on the line with a prompt's time, and else a long
-prompt, a subagent's report or a tool call."
+  "Open or close the innermost thing that point is in.
+That is a tool call, a subagent's report, a long prompt's text or, on the
+line with a prompt's time and everywhere else, the turn."
   (interactive)
-  (claude-reader--toggle-at (point)))
+  (let ((at-end (eobp)))
+    (claude-reader--toggle-at (point))
+    ;; Go on following new messages.
+    (when at-end
+      (goto-char (point-max))
+      (recenter -1))))
 
 (defun claude-reader-toggle-turns ()
   "Close all turns, which leaves the prompts, or open all if none is open."
