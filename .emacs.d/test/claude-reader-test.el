@@ -684,6 +684,65 @@ USAGE is an alist of the tokens."
       (should (string-suffix-p " First" (nth 0 labels)))
       (should (string-suffix-p " Second" (nth 1 labels))))))
 
+;;; Quotes
+
+(defun claude-reader-test--quote (from to)
+  "Quote the reader's text from the start of FROM to the end of the next TO."
+  (let ((beg (claude-reader-test--find from)))
+    (save-excursion
+      (goto-char beg)
+      (claude-reader-quote beg (search-forward to)))))
+
+(ert-deftest claude-reader-test-quote-text ()
+  "A quote has the Markdown of the text, without the newlines around it."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "hi")
+       (claude-reader-test--reply
+        "a1" "u1" "Use **A** or [B](https://b.example).\n\n  - one\n  - two\n\n> old"))
+    (should (equal (claude-reader-test--quote "A" "B") "> A** or [B"))
+    (should (equal (claude-reader-test--quote "Use" "> old\n")
+                   (concat "> Use **A** or [B](https://b.example).\n>\n"
+                           ">   - one\n>   - two\n>\n> > old")))
+    (should (equal (claude-reader-test--quote "\n  - one" "one\n") ">   - one"))
+    (goto-char (claude-reader-test--find "\n\n  - one"))
+    (should-error (claude-reader-quote (point) (+ (point) 2)) :type 'user-error)))
+
+(ert-deftest claude-reader-test-quote-folded ()
+  "A quote has neither the text of closed folds nor the reader's buttons."
+  (claude-reader-test--with-turns
+    (should (equal (claude-reader-test--quote "line 9" "reply 2")
+                   (concat "> line 9\n> line 10…\n>\n>\n> reply 2")))
+    (goto-char (claude-reader-test--find "line 10"))
+    (claude-reader-toggle-fold)
+    (let ((quote (claude-reader-test--quote "line 29" "reply 2")))
+      (should (string-prefix-p "> line 29\n> line 30\n" quote))
+      (should-not (string-search "Show less" quote)))))
+
+(ert-deftest claude-reader-test-quote-table ()
+  "A table is quoted by rows, as Claude wrote it, also after it is wrapped again."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "hi")
+       (claude-reader-test--reply
+        "a1" "u1" (concat "before\n\n| a | b |\n|---|---|\n"
+                          "| [x](https://x.example) | one two three four five |\n"
+                          "| y | `z` |\n\nafter")))
+    (dolist (width '(80 20))
+      (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) width)))
+        (claude-reader--wrap-tables (selected-window)))
+      (should (eq (< width 30) (not (claude-reader-test--shown-p "one two three four five"))))
+      (should (equal (claude-reader-test--quote "before" "after")
+                     (concat "> before\n>\n> | a | b |\n> |---|---|\n"
+                             "> | [x](https://x.example) | one two three four five |\n"
+                             "> | y | `z` |\n>\n> after")))
+      (should (equal (claude-reader-test--quote "| a" "b") "> | a | b |\n> |---|---|"))
+      (should (equal (claude-reader-test--quote "one" "`z`")
+                     (concat "> | [x](https://x.example) | one two three four five |\n"
+                             "> | y | `z` |")))
+      ;; A selection that starts at the end of a row does not include that row.
+      (should (equal (claude-reader-test--quote "\n| y" "`z`") "> | y | `z` |"))
+      ;; Inside a cell, only the selected text.
+      (should (equal (claude-reader-test--quote "one" "two") "> one two")))))
+
 ;;; Folding
 
 (defun claude-reader-test--lines (n)

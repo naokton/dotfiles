@@ -945,10 +945,11 @@ no-break space, displayed as padding too."
     (put-text-property beg (point) 'face
                        '(markdown-ts-table-header markdown-ts-table))))
 
-(defun claude-reader--format-table (rows &optional width)
-  "Return the table ROWS aligned, and wrapped to WIDTH if non-nil.
+(defun claude-reader--format-table (lines &optional width)
+  "Return the table of the Markdown LINES aligned, and wrapped to WIDTH if non-nil.
 WIDTH is in columns of the unscaled font."
-  (let* ((latin (claude-reader--text-size "a"))
+  (let* ((rows (mapcar #'claude-reader--split-row lines))
+         (latin (claude-reader--text-size "a"))
          (scale (/ (float (cdr latin)) (cdr (claude-reader--text-size "あ"))))
          ;; Nil if they are as tall already.
          (scale (and (< scale 1) scale))
@@ -998,7 +999,7 @@ WIDTH is in columns of the unscaled font."
                    (cons header body)))
                  0 -1)))
     (propertize (if scale (claude-reader--scale-cjk table scale) table)
-                'claude-reader-table rows
+                'claude-reader-table lines
                 'claude-reader-layout (list widths scale claude-reader--cjk-ratio))))
 
 ;;; Buttons
@@ -1246,8 +1247,7 @@ parts share one document, so it would run on through every later part."
                   (delete-region beg (point))
                   (insert (with-current-buffer reader
                             ;; There, to measure in the reader's fonts.
-                            (claude-reader--format-table
-                             (mapcar #'claude-reader--split-row lines) width))
+                            (claude-reader--format-table lines width))
                           "\n"))))))
         (buffer-substring (point-min) (1- (point-max)))))))
 
@@ -1319,6 +1319,66 @@ the reader, the narrowest counts."
   (setq claude-reader--width nil)
   (when-let* ((window (get-buffer-window nil t)))
     (claude-reader--wrap-tables window)))
+
+;;; Quoting
+
+(defun claude-reader--table-markdown (beg end)
+  "Return the Markdown of the table rows from BEG to END, all in one table.
+Return only the selected text if it is inside a cell."
+  (let ((text (buffer-substring-no-properties beg end))
+        (lines (get-text-property beg 'claude-reader-table))
+        ;; A row's text property also covers the newline after it.  If the
+        ;; selection starts at that newline, skip to the next row.
+        (first (get-text-property (save-excursion
+                                    (goto-char beg)
+                                    (skip-chars-forward "\n" (1- end))
+                                    (point))
+                                  'claude-reader-table-row))
+        (last (get-text-property (1- end) 'claude-reader-table-row)))
+    (if (not (string-match-p "[|\n]" text))
+        text
+      ;; The header, row 0, has two lines: its cells and the dashes below them.
+      (substring-no-properties
+       (string-join (seq-subseq lines (if (= first 0) 0 (1+ first)) (+ last 2))
+                    "\n")))))
+
+(defun claude-reader--unquoted (pos)
+  "Return the overlay that keeps the text at POS out of quotes, or nil.
+The overlay is a closed fold, or a button of the reader such as \"Show less\"."
+  (or (claude-reader--closed-fold pos)
+      (seq-find (lambda (ov) (eq (overlay-get ov 'face) 'claude-reader-fold))
+                (overlays-at pos))))
+
+(defun claude-reader-quote (beg end)
+  "Return the text from BEG to END as a Markdown quote.
+Tables are quoted as Claude wrote them, not as the reader aligns them.
+An ellipsis stands for the text of a closed fold."
+  (let ((parts nil))
+    (while (< beg end)
+      (let ((unquoted (claude-reader--unquoted beg))
+            (next beg)
+            (limit (next-single-property-change beg 'claude-reader-table nil end)))
+        (if unquoted
+            (progn
+              (setq next (min end (overlay-end unquoted)))
+              ;; Add one ellipsis, not two, for nested folds.
+              (when (and (claude-reader--closed-fold beg)
+                         (not (equal (car parts) "…")))
+                (push "…" parts)))
+          (while (and (< (setq next (next-overlay-change next)) limit)
+                      (not (claude-reader--unquoted next))))
+          (setq next (min next limit))
+          (push (if (get-text-property beg 'claude-reader-table)
+                    (claude-reader--table-markdown beg next)
+                  (buffer-substring-no-properties beg next))
+                parts))
+        (setq beg next)))
+    (let ((text (string-trim (string-join (nreverse parts))
+                             "\\(?:[ \t]*\n\\)+")))
+      (when (string-blank-p text)
+        (user-error "Nothing to quote"))
+      (mapconcat (lambda (line) (if (string-empty-p line) ">" (concat "> " line)))
+                 (split-string text "\n") "\n"))))
 
 ;;; Folding
 
