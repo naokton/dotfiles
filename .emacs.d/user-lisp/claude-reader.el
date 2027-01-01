@@ -2176,7 +2176,13 @@ without the branches left."
           (when (zerop claude-reader--offset)
             (setq entries (claude-reader--current-entries entries parents))))
         (save-excursion
-          (claude-reader--insert-entries entries))))
+          (claude-reader--insert-entries entries))
+        ;; Parse a whole conversation now.  If redisplay did, it would create an
+        ;; inline parser for every paragraph, visible or not, which is slow.
+        ;; New messages are left to redisplay, because they can change how the
+        ;; text before them is parsed, and it fontifies that text again.
+        (when (zerop claude-reader--offset)
+          (treesit-parser-root-node treesit-primary-parser))))
     (setq claude-reader--offset offset)))
 
 (defun claude-reader--current-transcript ()
