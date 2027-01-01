@@ -2305,10 +2305,13 @@ If AGAIN is non-nil, read the whole transcript again."
 (defun claude-reader--show (reader)
   (with-current-buffer reader (claude-reader--update))
   (pop-to-buffer-same-window reader)
+  ;; At the end, the window follows new messages.  Go there before `redisplay',
+  ;; which would otherwise fontify the start of the conversation too.
+  (goto-char (point-max))
+  (recenter -1)
   ;; Fit the tables in the window now: doing it later can move point.
   (redisplay)
-  ;; At the end, the window follows new messages.
-  (goto-char (point-max))
+  ;; Recenter again, because fitting the tables can change their heights.
   ;; Not left to redisplay: see `claude-reader--scroll-to-end'.
   (recenter -1)
   (unless claude-reader--timer
