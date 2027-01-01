@@ -396,7 +396,6 @@ this command instead of setting it globally."
   :global-minor-mode t)
 
 (leaf mb-depth
-  ;; Show the depth of nested minibuffers, as each needs its own C-g to close.
   :global-minor-mode minibuffer-depth-indicate-mode)
 
 (leaf savehist
