@@ -5,13 +5,18 @@
 ;; `markdown-table-layout-format' aligns the columns of a Markdown table, and
 ;; wraps its cells so that the table fits in a given width.  claude-reader.el
 ;; inserts the result in its buffer.
+;;
+;; `markdown-table-layout-mode' displays the tables of a file like that in
+;; `markdown-ts-view-mode', without changing the text of the buffer.
 
 ;;; Code:
 
 (require 'kinsoku)
+(require 'map)
 (require 'markdown-ts-mode)
 (require 'seq)
 (require 'subr-x)
+(require 'text-property-search)
 
 (defgroup markdown-table-layout nil
   "Lay out Markdown tables in the window's width."
@@ -352,6 +357,217 @@ for the same ROWS and INDENT, so is TEXTS."
               (mapcar (lambda (text) (markdown-table-layout--scale-cjk text scale))
                       texts)
             texts))))
+
+;;; Minor mode
+
+;; The buffer's text is the file's, so the mode cannot change it.  Overlays hide
+;; the source of each row, and display the lines of the laid out row instead.
+;; They are added by jit-lock, only to the tables that the window shows, as
+;; laying out a table takes time.
+
+(defvar-local markdown-table-layout--width nil
+  "The width in columns that tables are fitted in, or nil before one is known.")
+
+(defvar-local markdown-table-layout--measures nil
+  "The value of `markdown-table-layout-measure' that tables are laid out with.")
+
+(defconst markdown-table-layout--table-query
+  (treesit-query-compile 'markdown '((pipe_table) @table)))
+
+(defun markdown-table-layout--decorate (text header)
+  "Return TEXT, a laid out row, with buttons and faces, to be displayed.
+HEADER is non-nil for the header of a table."
+  (with-temp-buffer
+    (insert text)
+    (goto-char (point-min))
+    (while-let ((match (text-property-search-forward 'markdown-table-layout-link)))
+      (let ((beg (prop-match-beginning match))
+            (end (prop-match-end match)))
+        (markdown-ts--make-link-button beg end (prop-match-value match))
+        (put-text-property beg end 'face 'markdown-ts-link)))
+    (when header
+      (add-face-text-property (point-min) (point-max) 'markdown-ts-table-header t))
+    (buffer-string)))
+
+(defun markdown-table-layout--add-overlay (beg end &rest properties)
+  (let ((overlay (make-overlay beg end)))
+    (overlay-put overlay 'markdown-table-layout t)
+    (overlay-put overlay 'evaporate t)
+    (while properties
+      (overlay-put overlay (pop properties) (pop properties)))
+    overlay))
+
+(defun markdown-table-layout--toggle-row (overlays hide)
+  "Show the source of the row of OVERLAYS, or hide it if HIDE is non-nil."
+  (dolist (overlay overlays)
+    (map-do (lambda (property value)
+              (overlay-put overlay property (and hide value)))
+            (overlay-get overlay 'markdown-table-layout-shown))))
+
+(defun markdown-table-layout--show-line (beg end line indent last)
+  "Display LINE, a line of a laid out row, in place of the source from BEG to END.
+Indent it by INDENT columns.  LAST is non-nil for the last line of the row.
+Return the overlays."
+  (let ((add (lambda (beg end &rest shown)
+               (markdown-table-layout--add-overlay
+                beg end 'markdown-table-layout-shown shown))))
+    (list
+     ;; Display a character at the start of the line.  If all were hidden, C-p
+     ;; would stop below the line.
+     (funcall add beg (1+ beg) 'display `(space :width (,(1+ indent) . width)))
+     (funcall add (1+ beg) (1- end) 'invisible t)
+     (funcall add (1- end) end
+              'before-string (substring line 1)
+              'display (if last "" "\n")))))
+
+(defun markdown-table-layout--show-row (beg end text indent)
+  "Display TEXT, a laid out row, in place of the source from BEG to END.
+Indent the lines after the first by INDENT columns."
+  (let* ((lines (split-string text "\n"))
+         (count (length lines))
+         (size (/ (- end beg) count)))
+    ;; Each displayed line replaces at least two characters of the source.  Keep
+    ;; showing the source of a row that is too short for that.
+    (when (>= size 2)
+      ;; Display each line in place of a part of the source, so that a window can
+      ;; start at any line.  One string with all the lines also crashed Emacs
+      ;; 31.2 when point moved below the window.
+      (let ((overlays
+             (seq-mapcat
+              (pcase-lambda (`(,line . ,i))
+                (let ((start (+ beg (* i size)))
+                      (last (= i (1- count))))
+                  (markdown-table-layout--show-line
+                   start (if last end (+ start size))
+                   line (if (= i 0) 0 indent) last)))
+              (seq-map-indexed #'cons lines))))
+        (markdown-table-layout--toggle-row overlays t)
+        ;; When isearch finds text in the row, show the source until the search
+        ;; moves on or ends.
+        (dolist (overlay overlays)
+          (overlay-put overlay 'isearch-open-invisible-temporary
+                       (lambda (_ hide)
+                         (markdown-table-layout--toggle-row overlays hide)))
+          (overlay-put overlay 'isearch-open-invisible
+                       (lambda (_)
+                         (markdown-table-layout--toggle-row overlays t))))))))
+
+(defun markdown-table-layout--rows (table)
+  "Return the start and end of each row of the tree-sitter node TABLE, as conses."
+  (save-excursion
+    (mapcar (lambda (row)
+              (goto-char (treesit-node-start row))
+              (cons (point) (pos-eol)))
+            ;; Leave out the nodes of the indentation in a list, and of the > in a
+            ;; quote.
+            (treesit-filter-child
+             table
+             (lambda (node)
+               (member (treesit-node-type node) markdown-ts--table-row-types))))))
+
+(defun markdown-table-layout--show-table (rows)
+  "Display the table with ROWS, a list of conses of positions, laid out."
+  (let* ((beg (caar rows))
+         (end (cdar (last rows)))
+         (indent (save-excursion (goto-char beg) (current-column)))
+         (texts (cdr (markdown-table-layout-format
+                      (mapcar (pcase-lambda (`(,beg . ,end))
+                                (markdown-table-layout-split-row
+                                 (buffer-substring-no-properties beg end)))
+                              rows)
+                      markdown-table-layout--measures
+                      markdown-table-layout--width
+                      indent))))
+    ;; Remove the overlays of an earlier layout, made before the last rows of the
+    ;; table were added.
+    (remove-overlays beg end 'markdown-table-layout t)
+    (seq-mapn (pcase-lambda (`(,start . ,end) text)
+                (markdown-table-layout--show-row
+                 start end
+                 (markdown-table-layout--decorate text (= start beg))
+                 indent))
+              rows texts)
+    (markdown-table-layout--add-overlay
+     beg end
+     'markdown-table-layout-source (buffer-substring-no-properties beg end))))
+
+(defun markdown-table-layout--tables (&optional beg end)
+  "Return the tree-sitter nodes of the tables between BEG and END."
+  (treesit-query-capture 'markdown markdown-table-layout--table-query beg end t))
+
+(defun markdown-table-layout--fontify (beg end)
+  "Display the tables between BEG and END laid out, for jit-lock.
+Show their source if the mode shows the markup."
+  (save-restriction
+    (widen)
+    (let ((tables (and markdown-table-layout--width
+                       markdown-ts-hide-markup
+                       (mapcar #'markdown-table-layout--rows
+                               (markdown-table-layout--tables beg end)))))
+      ;; Remove the overlays of a table that has changed, or is not a table any
+      ;; more.
+      (dolist (overlay (overlays-in beg end))
+        (when-let* ((source (overlay-get overlay 'markdown-table-layout-source))
+                    (start (overlay-start overlay))
+                    (stop (overlay-end overlay)))
+          (if-let* (((equal source (buffer-substring-no-properties start stop)))
+                    (table (seq-find (lambda (rows)
+                                       (and (= (caar rows) start)
+                                            (= (cdar (last rows)) stop)))
+                                     tables)))
+              ;; Skip a table that is laid out already.  jit-lock calls this
+              ;; function for each part of a long table.
+              (setq tables (delq table tables))
+            (remove-overlays start stop 'markdown-table-layout t))))
+      (mapc #'markdown-table-layout--show-table tables))))
+
+(defun markdown-table-layout--refresh ()
+  "Lay out the tables of the buffer again when they are displayed next."
+  (setq markdown-table-layout--measures (markdown-table-layout-measure))
+  (save-restriction
+    (widen)
+    (remove-overlays nil nil 'markdown-table-layout t)
+    (dolist (table (markdown-table-layout--tables))
+      (jit-lock-refontify (treesit-node-start table) (treesit-node-end table)))))
+
+(defun markdown-table-layout--follow-width (window)
+  "Fit the tables of the buffer in WINDOW in the width of its text."
+  (with-current-buffer (window-buffer window)
+    (let ((width (markdown-table-layout-window-width
+                  (get-buffer-window-list nil nil t))))
+      (unless (eql width markdown-table-layout--width)
+        (setq markdown-table-layout--width width)
+        (markdown-table-layout--refresh)))))
+
+(defun markdown-table-layout--turn-off ()
+  ;; A change of the major mode keeps the overlays, which hide the source.
+  (markdown-table-layout-mode -1))
+
+;;;###autoload
+(define-minor-mode markdown-table-layout-mode
+  "Display Markdown tables with aligned columns, fitted in the window's width.
+This is for `markdown-ts-view-mode'.  The text of the buffer does not change."
+  :lighter nil
+  (if markdown-table-layout-mode
+      (progn
+        (jit-lock-register #'markdown-table-layout--fontify)
+        ;; Run after the function of `center-margin-mode' on this hook, which
+        ;; changes the width by setting the margins.
+        (add-hook 'window-size-change-functions
+                  #'markdown-table-layout--follow-width 90 t)
+        (add-hook 'text-scale-mode-hook #'markdown-table-layout--refresh nil t)
+        (add-hook 'change-major-mode-hook #'markdown-table-layout--turn-off nil t)
+        (when-let* ((window (get-buffer-window nil t)))
+          (markdown-table-layout--follow-width window)))
+    (jit-lock-unregister #'markdown-table-layout--fontify)
+    (remove-hook 'window-size-change-functions
+                 #'markdown-table-layout--follow-width t)
+    (remove-hook 'text-scale-mode-hook #'markdown-table-layout--refresh t)
+    (remove-hook 'change-major-mode-hook #'markdown-table-layout--turn-off t)
+    (setq markdown-table-layout--width nil)
+    (save-restriction
+      (widen)
+      (remove-overlays nil nil 'markdown-table-layout t))))
 
 (provide 'markdown-table-layout)
 
