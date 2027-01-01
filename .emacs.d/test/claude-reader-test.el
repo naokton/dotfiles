@@ -211,13 +211,13 @@ USAGE is an alist of the tokens."
                        '(space :width (1 . width))))
         (should (equal (substring-no-properties shown)
                        (make-string (- (length line) 2) char)))
-        (should (eq (get-text-property 0 'face shown) 'claude-reader-table-rule))
+        (should (eq (get-text-property 0 'face shown) 'markdown-table-layout-rule))
         ;; One string for the rest of the row.
         (should-not (next-single-property-change 1 'claude-reader-display line))))))
 
 (ert-deftest claude-reader-test-table-wrapped-by-displayed-width ()
   "Cells are wrapped by the width that CJK characters are displayed in."
-  (cl-letf (((symbol-function 'claude-reader--text-size)
+  (cl-letf (((symbol-function 'markdown-table-layout--text-size)
              (lambda (text &optional scale)
                (cond ((equal text "a") '(10 . 20))
                      (scale '(15 . 20))
@@ -245,7 +245,7 @@ USAGE is an alist of the tokens."
       (claude-reader--wrap-tables (selected-window))
       (should (string-search "| one two three | x" (claude-reader-test--text)))
       (goto-char (claude-reader-test--find "three"))
-      (cl-letf (((symbol-function 'claude-reader--text-size)
+      (cl-letf (((symbol-function 'markdown-table-layout--text-size)
                  (lambda (text &optional _) (if (equal text "a") '(2 . 2) '(4 . 2)))))
         (text-scale-set 1))
       ;; Half as many columns, each twice as wide.
@@ -277,7 +277,7 @@ USAGE is an alist of the tokens."
 
 (ert-deftest claude-reader-test-table-wrapped-after-period ()
   "A line can end after a period with one space."
-  (should (equal (claude-reader--wrap-cell "One two. Three four" 10)
+  (should (equal (markdown-table-layout--wrap-cell "One two. Three four" 10)
                  '("One two." "Three four"))))
 
 (ert-deftest claude-reader-test-table-follows-width ()
