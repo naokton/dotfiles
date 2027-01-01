@@ -5,35 +5,37 @@
 ;; Claude Code draws its TUI on a monospace grid, so its terminal buffer
 ;; cannot use `variable-pitch-mode'.  This package shows the conversation
 ;; of the Claude Code session running in a ghostel terminal in a separate
-;; `markdown-ts-view-mode' buffer, where prose can be variable-pitch.  The
-;; reader takes the terminal's window, and gives it back when it quits.
+;; `markdown-ts-view-mode' buffer, the reader, where prose can be
+;; variable-pitch.  The reader is shown in the terminal's window, and quitting
+;; the reader shows the terminal there again.
 ;;
-;; The session comes from ~/.claude/sessions/PID.json, which Claude Code
-;; keeps for its process: the terminal's foreground process gives PID, and
-;; the file's sessionId names the transcript, a JSONL file under
-;; ~/.claude/projects/.  A timer appends new transcript lines while the
-;; reader is shown, and follows the terminal to a new session after
-;; /clear or /resume.  The reader's mode line shows the program status
-;; Claude Code reports to the terminal, as ghostel's does.
+;; Claude Code writes the id of its session in ~/.claude/sessions/PID.json,
+;; where PID is the pid of the terminal's foreground process.  The transcript of
+;; the session is a JSONL file under ~/.claude/projects/, named after the id.
+;; A timer appends new transcript lines while the reader is shown.  After
+;; /clear or /resume, the reader shows the terminal's new session.  The
+;; reader's mode line shows the program status that Claude Code reports to the
+;; terminal, as the mode line of ghostel does.
 ;;
-;; A past session, opened from claude-reader-history.el, has no terminal
-;; until `claude-reader-show-terminal' resumes it in a new one.
+;; A past session, opened from claude-reader-history.el, has no terminal until
+;; `claude-reader-show-terminal' resumes the session in a new terminal.
 ;;
-;; A reader has the session's title in its name, as claude-reader-history's
-;; list shows it, and the name follows the title and the terminal's session.
+;; The buffer name of a reader has the title of the session, and changes when
+;; the title or the terminal's session changes.
 ;;
-;; Claude Code saves the fork that `claude-reader-btw' asks in as a session of
-;; its own, named "btw: QUESTION".
+;; `claude-reader-btw' asks a side question in a fork of the session.  Claude
+;; Code saves the fork as a separate session, named "btw: QUESTION".
 ;;
-;; A subagent's messages are in a transcript of its own, SESSION/subagents/
-;; agent-ID.jsonl next to the session's.  A subagent that hands its report
-;; back sends it as a message of its own, and the tool result or task
-;; notification of that subagent only points to the message.
+;; The messages of a subagent are in a separate transcript,
+;; SESSION/subagents/agent-ID.jsonl, next to the transcript of the session.
+;; Some subagents send their report to the session as a message.  The tool
+;; result or the task notification of such a subagent only says that the report
+;; came as a message.
 ;;
-;; The emacs-claude-reader mod of Claude Code, in .claude/skills of the
-;; dotfiles repository, saves the current model and effort and the context
-;; usage, for the mode line, and the rate limit usage, for the header line, in
-;; ~/.cache/claude-reader/SESSION-ID.json.
+;; The emacs-claude-reader mod of Claude Code, in .claude/skills of the dotfiles
+;; repository, saves data for the reader in
+;; ~/.cache/claude-reader/SESSION-ID.json.  The mode line shows the model, the
+;; effort and the context usage, and the header line the rate limit usage.
 
 ;;; Code:
 
@@ -50,7 +52,8 @@
 (declare-function ghostel-foreground-pid "ghostel")
 (declare-function ghostel-send-string "ghostel")
 (declare-function ghostel-status-mode-line "ghostel-status")
-;; A past session's reader can use these before ghostel is loaded.
+;; The reader of a past session can use these functions before ghostel is
+;; loaded.
 (autoload 'ghostel--file-uri-decode "ghostel")
 (autoload 'ghostel--goto-file-location "ghostel-links")
 (autoload 'ghostel-exec "ghostel")
@@ -66,7 +69,7 @@
 
 (defcustom claude-reader-show-tools t
   "When non-nil, show a one-line summary of each tool call.
-Its input and output can be opened below it."
+The input and output of a tool call can be opened below the summary."
   :type 'boolean)
 
 (defcustom claude-reader-image-max-width 600
@@ -83,7 +86,7 @@ A full-width character counts as two columns."
   :type 'natnum)
 
 (defcustom claude-reader-prompt-max-lines 10
-  "Lines that a folded prompt shows, or nil to fold none."
+  "Number of lines that a folded prompt shows, or nil to fold no prompts."
   :type '(choice (natnum :tag "Lines") (const :tag "Do not fold" nil)))
 
 (defcustom claude-reader-interval 1.0
@@ -109,7 +112,7 @@ A full-width character counts as two columns."
 
 (defface claude-reader-done '((t :inherit shadow :height 0.9))
   "Face for times and durations.
-They are the time above a prompt and the line that ends a turn.")
+Used for the time above a prompt, and for the line that ends a turn.")
 
 (defface claude-reader-rule
   '((t :inherit markdown-ts-thematic-break :overline t :extend t))
@@ -119,17 +122,17 @@ They are the time above a prompt and the line that ends a turn.")
   "Face for the lines below a table's header and between its rows.")
 
 (defface claude-reader-image '((t :box (:line-width 1 :color "gray60")))
-  "Face for the images the user pasted; its box draws their border.")
+  "Face for the images the user pasted.")
 
 (defface claude-reader-fold '((t :inherit shadow :height 0.9 :weight normal))
   "Face for the buttons on a long prompt, a report or a tool call.")
 
 (defface claude-reader-opened '((t :background "#eaf1fb" :extend t))
-  "Face for what can be opened, to set it apart from Claude's own text.
-That is a subagent's report, or the input and output of a tool call.")
+  "Face that sets opened text apart from Claude's own text.
+Used for a subagent's report, and for the input and output of a tool call.")
 
 (defconst claude-reader--prompt-columns 80
-  "Columns that count as one line of a prompt, whatever the window's width.")
+  "Columns that count as one line of a prompt, in windows of any width.")
 
 (defvar claude-reader--status-directory "~/.cache/claude-reader/"
   "Where the emacs-claude-reader mod saves the model and usage of each session.")
@@ -138,9 +141,9 @@ That is a subagent's report, or the input and output of a tool call.")
 
 (defvar-local claude-reader--terminal nil
   "The ghostel buffer whose Claude Code session this buffer shows.
-It is nil for a past session that was not resumed.")
+The value is nil for a past session that was not resumed.")
 (defvar-local claude-reader--session-id nil
-  "The id of the terminal's session, as its session file names it.")
+  "The id of the session in the terminal, from Claude Code's session file.")
 (defvar-local claude-reader--transcript nil
   "The transcript file shown, or nil before one is found.")
 (defvar-local claude-reader--title nil
@@ -148,26 +151,27 @@ It is nil for a past session that was not resumed.")
 (defvar-local claude-reader--offset 0
   "Bytes of `claude-reader--transcript' already shown.")
 (defvar-local claude-reader--last-kind nil
-  "Kind of the last part inserted.
-It is prompt, text, tool, event, done, interrupted or nil.")
+  "Kind of the last part inserted, or nil before one.
+The kinds are listed in `claude-reader--entry-parts'.")
 (defvar-local claude-reader--work-start nil
-  "When the prompt that started the last work was sent, as a Lisp time.")
+  "When the last work started, as a Lisp time.
+Work continues in a later turn if an event, not a prompt, starts that turn.")
 (defvar-local claude-reader--working nil
-  "Non-nil from a prompt until the turn that ends its work.")
+  "Non-nil during a turn, from the prompt or event that starts the turn.")
 (defvar-local claude-reader--prompts nil
   "The prompts in the buffer, the last first, as (START TITLE TIME TURN) lists.
-START is a marker, TITLE the start of the prompt's text, TIME the Lisp
-time it was sent, or nil, and TURN the fold that hides what follows the
-prompt, up to the next one.")
+START is a marker at the prompt, and TITLE is the start of the text.  TIME is
+when the prompt was sent, as a Lisp time, or nil.  TURN is the fold that
+hides the text between the prompt and the next prompt.")
 (defvar-local claude-reader--toggled nil
-  "What to keep open, or closed, when the transcript is redrawn.
+  "The folds that the user opened or closed, to restore after a redraw.
 Each element is the id of an open tool call, the uuid of an open prompt or
 report, or (turn . UUID) for a closed turn.")
 (defvar-local claude-reader--width nil
   "The width in columns that tables are fitted in, or nil before one is known.")
 (defvar-local claude-reader--mode-line-info nil
   "The session's model, effort and context usage, for the mode line, or nil.")
-;; The mode line keeps the text properties only of a risky variable.
+;; Without this, the mode line would ignore the text properties of the value.
 (put 'claude-reader--mode-line-info 'risky-local-variable t)
 (add-to-list 'mode-line-misc-info 'claude-reader--mode-line-info t)
 (defvar-local claude-reader--limits nil
@@ -178,13 +182,14 @@ report, or (turn . UUID) for a closed turn.")
   "The tokens of the conversation up to the last reply, or 0 before one.")
 (defvar-local claude-reader--work-context 0
   "What `claude-reader--context' was when the last work started.
-In the first work, it is what Claude read to write the first reply.")
+For the first work, the value is the tokens that Claude read to write the
+first reply.")
 (defvar-local claude-reader--last-uuid nil
   "The uuid of the last transcript entry read.")
 (defvar-local claude-reader--agent-id nil
   "The id of the subagent whose transcript this buffer shows, or nil.")
 (defvar-local claude-reader--session-directory nil
-  "In a subagent's reader, the working directory of the session's.")
+  "In a subagent's reader, the working directory of the session's reader.")
 
 ;;; Major mode
 
@@ -202,21 +207,22 @@ In the first work, it is what Claude read to write the first reply.")
   "<remap> <backward-button>" #'claude-reader-previous-button)
 
 (defun claude-reader--markdown-p (node)
-  "Return non-nil if the inline markup in NODE is to be parsed.
-It is not in tool and event lines, which are plain text, and table headers."
+  "Return non-nil if the inline markup in NODE should be parsed.
+Return nil in tool and event lines, which are plain text, and in table
+headers, which have their own faces."
   (let ((start (treesit-node-start node)))
     (not (or (get-text-property start 'claude-reader-plain)
              (get-text-property start 'claude-reader-table-header)))))
 
 (defun claude-reader--inline-range (node _offset)
-  "Return the range of the inline NODE, up to any table header in it."
+  "Return the range of the inline NODE, ending before any table header in NODE."
   (let ((beg (treesit-node-start node))
         (end (treesit-node-end node)))
     (cons beg (or (text-property-any beg end 'claude-reader-table-header t) end))))
 
 (defun claude-reader--fill-prefix (prefix)
   "Return PREFIX, the indent of wrapped lines, with the background of the line.
-PREFIX is nil in a code block, where the line's own indent is used."
+PREFIX is nil in a code block.  The indent of the line is then used."
   (let ((prefix (or prefix (and (looking-at adaptive-fill-regexp)
                                 (match-string 0))))
         (face (cond ((get-char-property (point) 'claude-reader-opened)
@@ -228,7 +234,8 @@ PREFIX is nil in a code block, where the line's own indent is used."
     prefix))
 
 (define-advice markdown-ts--fontify-code-block (:after (node &rest _) claude-reader)
-  "Put the background of code blocks below that of `claude-reader--mark-opened'."
+  "Put the background of code blocks below that of opened text.
+Opened text has an overlay with the priority -1, so use a lower priority."
   (when-let* (((derived-mode-p 'claude-reader-mode))
               (ov (cdr (get-char-property-and-overlay
                         (treesit-node-start node) 'markdown-ts-code-block))))
@@ -236,23 +243,27 @@ PREFIX is nil in a code block, where the line's own indent is used."
 
 (define-derived-mode claude-reader-mode markdown-ts-view-mode "Claude Reader"
   "Major mode for reading a Claude Code session's messages."
-  ;; The text is generated; undo would only keep copies of it.
+  ;; Disable undo, which would only keep copies of the generated text.
   (buffer-disable-undo)
   (visual-line-mode 1)
   ;; Disable folding by heading.  Such a fold would not stop at the next
   ;; prompt, because prompts are not headings.
   (outline-minor-mode -1)
   ;; Skip folded lines in `next-logical-line'.
-  ;; Turning `outline-minor-mode' off has set this to nil.
+  ;; Turning off `outline-minor-mode' has set `line-move-ignore-invisible' to
+  ;; nil.
   (setq-local line-move-ignore-invisible t)
   ;; Wrap Japanese text between characters, not only at spaces.
   (setq-local word-wrap-by-category t)
-  ;; font-lock manages `display' and `invisible', and would remove them.
+  ;; Use our own names for the `display' and `invisible' properties.  font-lock
+  ;; removes the properties with the standard names when it fontifies the text.
   (setq-local char-property-alias-alist
               (append '((display claude-reader-display)
                         (invisible claude-reader-invisible))
                       char-property-alias-alist))
-  ;; Replace the mode's first setting, which parses inline markup everywhere.
+  ;; Parse inline markup only where `claude-reader--markdown-p' allows.  The
+  ;; first setting of the parent mode parses inline markup everywhere, so
+  ;; replace that setting.
   (setq-local treesit-range-settings
               (append (treesit-range-rules
                        :embed 'markdown-inline :host 'markdown :local t
@@ -261,13 +272,17 @@ PREFIX is nil in a code block, where the line's own indent is used."
                           (:pred? claude-reader--markdown-p @markdown-inline))))
                       (cdr treesit-range-settings)))
   (font-lock-add-keywords nil '((claude-reader--fontify-table-headers)) 'append)
-  ;; Redisplay evaluates it with the window selected, so point is the window's.
+  ;; Each window that shows the reader has its own header line.  Redisplay
+  ;; selects the window before the evaluation, so point is the window's point.
   (setq-local header-line-format '(:eval (claude-reader--header-line)))
   (setq-local imenu-create-index-function #'claude-reader--imenu-index)
-  ;; Outermost, as a mode hook may set the prefix's face.
+  ;; A function that a mode hook adds can also set the face of the prefix.  With
+  ;; depth -100, `claude-reader--fill-prefix' runs after such a function, and
+  ;; adds the background to the final prefix.
   (add-function :filter-return (local 'adaptive-fill-function)
                 #'claude-reader--fill-prefix '((depth . -100)))
-  ;; After `center-margin-mode', which sets the margins there.
+  ;; With depth 90, fit the tables after `center-margin-mode' sets the margins
+  ;; in the same hook.  The width of the tables depends on the margins.
   (add-hook 'window-size-change-functions #'claude-reader--wrap-tables 90 t)
   (add-hook 'text-scale-mode-hook #'claude-reader--rewrap-tables nil t))
 
@@ -306,7 +321,9 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
               (let* ((session (claude-reader--read-json file))
                      (pid (alist-get 'pid session)))
                 (and (equal id (alist-get 'sessionId session))
-                     ;; A killed process leaves its file, and its pid is reused.
+                     ;; Check that the process is Claude Code.  The session
+                     ;; file of a killed Claude Code remains, and another
+                     ;; process can get the same pid.
                      (string-match-p "claude" (or (alist-get 'args (process-attributes pid))
                                                   ""))
                      pid)))
@@ -314,13 +331,15 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
              (expand-file-name "sessions/*.json" claude-reader-directory))))
 
 (defun claude-reader--find-transcript (id)
-  "Return the transcript file of the session ID."
+  "Return the transcript file of the session ID, or nil."
   (car (file-expand-wildcards
         (expand-file-name (format "projects/*/%s.jsonl" id)
                           claude-reader-directory))))
 
 (defun claude-reader--agent-file (id extension)
-  "Return the file of the subagent ID, or of a subagent's own, with EXTENSION."
+  "Return the name of the file with EXTENSION for the subagent ID.
+All subagents of a session, including those that a subagent started, have
+their files in the same directory."
   (expand-file-name (format "agent-%s%s" id extension)
                     (if claude-reader--agent-id
                         (file-name-directory claude-reader--transcript)
@@ -333,7 +352,8 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
              (claude-reader--read-json (claude-reader--agent-file id ".meta.json"))))
 
 (defun claude-reader--agent-directory (id)
-  "Return the subagent ID's worktree, or its starter's directory if it has none."
+  "Return the worktree of the subagent ID.
+If the subagent has none, return the directory of the agent that started it."
   (let ((worktree (claude-reader--agent-info id 'worktreePath))
         (parent (claude-reader--agent-info id 'parentAgentId)))
     (cond ((and worktree (file-directory-p worktree))
@@ -349,21 +369,23 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
 
 (defun claude-reader--read-entries (file offset size)
   "Return (ENTRIES . NEW-OFFSET) for the lines of FILE from byte OFFSET to SIZE.
-SIZE is nil for all of them.
-ENTRIES are the complete lines parsed as JSON, without malformed ones.
-A partly written last line is left for the next read."
+SIZE is the byte position to stop at, or nil for the end of FILE.  ENTRIES
+are the lines parsed as JSON, without malformed lines.  NEW-OFFSET is before
+a last line that is only partly written, so that the next read starts with
+that line."
   (with-temp-buffer
     (set-buffer-multibyte nil)
     (insert-file-contents-literally file nil offset size)
     (goto-char (point-max))
     (if (not (search-backward "\n" nil t))
         (cons nil offset)
-      ;; In a unibyte buffer, position N follows byte N - 1.
+      ;; The buffer is unibyte, so END - 1 bytes are before the position END.
       (let ((end (1+ (point)))
             (entries nil))
         (goto-char (point-min))
-        ;; `json-parse-buffer' decodes UTF-8 itself, so the lines, some of
-        ;; them megabytes of tool output, are never copied into strings.
+        ;; Parse the lines in the buffer.  Some lines have megabytes of tool
+        ;; output, and would be slow to copy into strings.  The buffer needs no
+        ;; decoding, because `json-parse-buffer' decodes UTF-8.
         (while (progn (skip-chars-forward "\n") (< (point) end))
           (let ((start (point)))
             (condition-case nil
@@ -380,20 +402,23 @@ A partly written last line is left for the next read."
 
 (defconst claude-reader--title-fields
   '(("custom-title" . customTitle) ("ai-title" . aiTitle) ("last-prompt" . lastPrompt))
-  "Alist from the types of entries that hold a title to its field, best first.")
+  "Alist of (TYPE . FIELD), the best type of title first.
+An entry of TYPE has a title in FIELD.")
 
 (defun claude-reader--title-rank (type)
-  "Return the rank of titles in entries of TYPE, 0 if they hold none."
+  "Return the rank of titles in entries of TYPE, or 0 if they have none.
+A better title has a higher rank."
   (length (member type (mapcar #'car claude-reader--title-fields))))
 
 (defun claude-reader--newer-title (title entry)
-  "Return the title that ENTRY gives its session, or TITLE if it has none.
-A title is (RANK . TEXT), and one of a lower rank does not replace TITLE."
+  "Return the session's title in ENTRY, or TITLE if ENTRY has none.
+A title is (RANK . TEXT).  Also return TITLE if the title in ENTRY has a
+lower rank."
   (let* ((type (alist-get 'type entry))
          (rank (claude-reader--title-rank type))
          (field (cdr (assoc type claude-reader--title-fields)))
          (text (and field (alist-get field entry))))
-    ;; Claude Code also writes empty custom titles.
+    ;; Ignore empty titles.  Claude Code can write an empty custom title.
     (if (and text (not (string-blank-p text)) (>= rank (or (car title) 0)))
         (cons rank (truncate-string-to-width
                     (string-clean-whitespace text) 100 nil nil "…"))
@@ -402,19 +427,19 @@ A title is (RANK . TEXT), and one of a lower rank does not replace TITLE."
 (defun claude-reader--entry-model (entry)
   (when-let* (((equal (alist-get 'type entry) "assistant"))
               (id (alist-get 'model (alist-get 'message entry)))
-              ;; Recorded for an API error.
+              ;; Claude Code records an API error as a message of this model.
               ((not (equal id "<synthetic>"))))
-    ;; Claude Code before 2.1.212 did not record the effort.
+    ;; The effort is nil if Claude Code was older than 2.1.212.
     (claude-reader--format-model id (alist-get 'effort entry))))
 
 (defun claude-reader--entry-context (entry)
   "Return (READ . TOTAL) if ENTRY is Claude's message, or nil.
-READ is the tokens of the conversation that Claude read to write it, the
-system prompt included, and TOTAL counts what Claude wrote too."
+READ is the number of tokens that Claude read to write the message,
+including the system prompt.  TOTAL also includes the tokens of the message."
   (let-alist (alist-get 'usage (alist-get 'message entry))
     (let ((read (+ (or .input_tokens 0) (or .cache_read_input_tokens 0)
                    (or .cache_creation_input_tokens 0))))
-      ;; It is 0 for an API error.
+      ;; An API error is recorded with 0 tokens.
       (when (> read 0)
         (cons read (+ read (or .output_tokens 0)))))))
 
@@ -434,17 +459,21 @@ system prompt included, and TOTAL counts what Claude wrote too."
 
 ;;; Branches
 
-;; The transcript is a tree: each entry names its parent.  When the user
-;; edits a prompt or rewinds, the new prompt's parent is an earlier
-;; entry, and the entries after that one stay in the file, left.
+;; The transcript is a tree, in which each entry has the uuid of its parent.
+;; When the user edits a prompt or rewinds, the parent of the new prompt is an
+;; earlier entry.  The entries between the parent and the new prompt stay in the
+;; file, but are no longer part of the conversation.
 
 (defun claude-reader--branch-parents (entries last)
   "Return (PARENTS . LAST) for ENTRIES, which follow the entry whose uuid is LAST.
-PARENTS has, for each entry, the parent it starts a branch from, root
-for a new first prompt, which has no parent, or nil; and the LAST
-returned is the uuid of the last entry.
-A prompt starts a branch when its parent is not the last entry.  The
-results of parallel tool calls do not: each follows its own call."
+PARENTS has an element for each entry.  If the entry starts a branch, the
+element is the uuid of the entry's parent, or `root' for a new first
+prompt, which has no parent.  Otherwise the element is nil.  The returned
+LAST is the uuid of the last entry.
+
+A prompt starts a branch if its parent is not the entry before the prompt.
+The result of a tool call never starts a branch.  The parent of the result
+is the call, and with parallel calls, other entries can be between the two."
   (cons (mapcar (lambda (entry)
                   (when-let* ((uuid (alist-get 'uuid entry)))
                     (let ((parent (alist-get 'parentUuid entry)))
@@ -459,14 +488,14 @@ results of parallel tool calls do not: each follows its own call."
         last))
 
 (defun claude-reader--current-entries (entries parents)
-  "Return ENTRIES, a transcript from its start, without the branches left.
-PARENTS are their branch parents, as `claude-reader--branch-parents'
-returns them.  A prompt that starts a branch drops the entries after its
-parent."
+  "Return ENTRIES without the branches that the user discarded.
+ENTRIES must begin at the start of a transcript.  PARENTS are the parents
+that `claude-reader--branch-parents' returned for ENTRIES."
   (let ((positions (make-hash-table :test #'equal))
         (kept nil)
         (i 0))
-    ;; The parent of a new first prompt is before every entry.
+    ;; A new first prompt, whose parent is `root', discards all entries before
+    ;; it.
     (puthash 'root -1 positions)
     (seq-mapn (lambda (entry parent)
                 (when-let* ((pos (and parent (gethash parent positions))))
@@ -483,14 +512,15 @@ parent."
 
 (defun claude-reader--prompt (content time human &optional role)
   "Return the prompt part for what the user sent in CONTENT at TIME.
-A slash command, recorded in <command-name> and <command-args> tags,
-becomes its command line, and a shell command typed after `!', recorded
-in <bash-input>, becomes `! COMMAND'.  Unless given, ROLE is command for a
-slash command that Claude Code runs itself, as /theme, which starts no
-turn; unlike a skill's, its message is not marked as HUMAN.  Return nil if
-the user sent nothing: tool results, <system-reminder> blocks the harness
-attaches and, unless HUMAN says the user typed the message, harness
-messages such as <local-command-stdout> are not the user's."
+HUMAN is non-nil if the message is known to be a prompt.  Return nil if
+CONTENT has only tool results or <system-reminder> blocks, or, unless HUMAN
+is non-nil, output such as <local-command-stdout>.
+
+The text of a slash command is its command line, and the text of a shell
+command typed after `!' is `! COMMAND'.  If ROLE is nil, a slash command
+that is not HUMAN gets the role command.  Claude Code runs such a command,
+for example /theme, without starting a turn.  A slash command that runs a
+skill starts a turn, and is HUMAN."
   (unless (claude-reader--has-block-p content "tool_result")
     (let* ((blocks (if (stringp content)
                        (list `((type . "text") (text . ,content)))
@@ -518,7 +548,8 @@ messages such as <local-command-stdout> are not the user's."
                                     "<command-args>\\(\\(?:.\\|\n\\)*?\\)</command-args>"
                                     text)
                                    (match-string 1 text)))))))
-      ;; As code, or the shell's * and _ would be Markdown.
+      ;; Show a shell command as code, so that * and _ are not read as
+      ;; Markdown.
       (when (string-match "\\`<bash-input>\\(\\(?:.\\|\n\\)*\\)</bash-input>\\'" text)
         (setq text (format "`! %s`" (string-trim (match-string 1 text)))))
       (unless (or (and (not human) (string-prefix-p "<" text))
@@ -531,14 +562,15 @@ messages such as <local-command-stdout> are not the user's."
                   (string-replace "&gt;" ">" (string-replace "&lt;" "<" text))))
 
 (defun claude-reader--handed-back-p (reply)
-  "Return non-nil if REPLY only says that the report came as a message."
+  "Return non-nil if REPLY only says that the report came as another message."
   (string-prefix-p "This agent's report was delivered to you as a message from"
                    reply))
 
 (defun claude-reader--handback-report (origin)
-  "Return the report that ORIGIN's message hands back, or nil."
+  "Return the subagent's report in ORIGIN, the origin of a message, or nil."
   (or (alist-get 'handbackReportText origin)
-      ;; Claude Code 2.1.296 has it only in the message, indented.
+      ;; Claude Code 2.1.296 records the report only in the text of the message,
+      ;; indented by two spaces.
       (when-let* ((body (alist-get 'body origin))
                   (head "The report follows:\n")
                   (beg (string-search head body)))
@@ -546,21 +578,23 @@ messages such as <local-command-stdout> are not the user's."
                                   (substring body (+ beg (length head)))))))
 
 (defun claude-reader--handback (origin time role)
-  "Return the event part for ORIGIN's message if it hands back a report.
-The message came at TIME, and ROLE is as `claude-reader--entry-parts' says."
+  "Return the event part for a message from ORIGIN, or nil.
+Return nil if the message is not a subagent's report.  The message came at
+TIME, and ROLE is a role of an event in `claude-reader--entry-parts'."
   (when-let* (((alist-get 'handback origin))
               (id (alist-get 'from origin)))
     (list 'event
           :name (alist-get 'name origin)
           :time time
           :role role
-          ;; Without the report, the conversation can still be opened.
+          ;; If the report is not found, keep ID, to let the user open the
+          ;; subagent's conversation.
           :report (cons id (string-trim
                             (or (claude-reader--handback-report origin) ""))))))
 
 (defun claude-reader--notification (text time)
   "Return the event part for a task notification TEXT that came at TIME.
-Return nil for one whose report came as a message."
+Return nil if the report of the task came as another message."
   (let* ((field (lambda (tag)
                   (when-let* ((open (format "<%s>" tag))
                               (beg (string-search open text))
@@ -574,14 +608,16 @@ Return nil for one whose report came as a message."
       (list 'event
             :text summary
             :time time
-            ;; A subagent that failed may have no reply, and a background
-            ;; command has an id too.
+            ;; Keep the id of a subagent even without a reply, which a failed
+            ;; subagent may not have.  A background command also has an id, but
+            ;; no conversation to open.
             :report (when (and id (or (not (string-empty-p reply))
                                       (string-prefix-p "Agent \"" summary)))
                       (cons id reply))))))
 
 (defun claude-reader--agent-result (result time)
-  "Return the event part for RESULT, a toolUseResult, if it is a subagent's."
+  "Return the event part for RESULT, a toolUseResult, or nil.
+Return nil if RESULT is not a subagent's report."
   (when-let* (((consp result))
               ((equal (alist-get 'status result) "completed"))
               (id (alist-get 'agentId result))
@@ -597,7 +633,7 @@ Return nil for one whose report came as a message."
 
 (defun claude-reader--queued-part (attachment time)
   "Return the part for a message that came at TIME while Claude was working.
-Return nil if ATTACHMENT is not one, or one that is not shown."
+Return nil if ATTACHMENT is not such a message, or should not be shown."
   (let* ((mode (alist-get 'commandMode attachment))
          (prompt (alist-get 'prompt attachment))
          (origin (alist-get 'origin attachment))
@@ -606,7 +642,7 @@ Return nil if ATTACHMENT is not one, or one that is not shown."
     (when (equal (alist-get 'type attachment) "queued_command")
       (cond ((claude-reader--handback origin time 'result))
             ((and (equal mode "task-notification") (stringp prompt))
-             ;; Of these, show only subagents' reports.
+             ;; Show a task notification only if it has a report.
              (let ((event (claude-reader--notification prompt time)))
                (and (plist-get (cdr event) :report) event)))
             (t (claude-reader--prompt prompt time human 'queued))))))
@@ -615,8 +651,9 @@ Return nil if ATTACHMENT is not one, or one that is not shown."
   "Return the part to show for BLOCK of Claude's message ENTRY, or nil."
   (pcase (alist-get 'type block)
     ((or "text"
-         ;; A progress update Claude writes while it works, which the TUI
-         ;; shows as a "summary".  Other thinking is empty.
+         ;; Show the progress updates that Claude writes while working.  Claude
+         ;; Code records a progress update as thinking, in an entry that has
+         ;; staysIfReplyIsCut.
          (and "thinking" (guard (alist-get 'staysIfReplyIsCut entry))))
      (let ((text (string-trim (or (alist-get 'text block)
                                   (alist-get 'thinking block)
@@ -624,35 +661,46 @@ Return nil if ATTACHMENT is not one, or one that is not shown."
        (unless (string-empty-p text) (list 'text :text text))))
     ("tool_use"
      (if (equal (alist-get 'name block) "SubagentHandback")
-         ;; A subagent's report, which its conversation ends with.
+         ;; A subagent hands back its report with this tool call.  Show the
+         ;; report as the last text of the subagent's conversation.
          (when-let* ((report (alist-get 'message (alist-get 'input block))))
            (list 'text :text (string-trim report)))
        (list 'tool :block block)))))
 
 (defun claude-reader--turn-end-p (entry)
   "Return non-nil if ENTRY, Claude's message, ends a turn.
-Claude Code records the end itself, as turn_duration, only in its TUI."
+Claude Code also records a turn_duration entry at the end of a turn, but
+only when it runs in its TUI."
   (let ((message (alist-get 'message entry)))
     (and (or (equal (alist-get 'stop_reason message) "end_turn")
              (alist-get 'isApiErrorMessage entry))
-         ;; A message's thinking has an entry of its own, before the text's.
+         ;; The thinking of a message is in a separate entry, before the entry
+         ;; with the text.  Require text, to find the end only once.
          (claude-reader--has-block-p (alist-get 'content message) "text"))))
 
 (defun claude-reader--entry-parts (entry)
   "Return the parts of transcript ENTRY to show, as (KIND . PLIST) lists.
-KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
-- prompt, what the user sent: :text, :images, the base64 data of the
-  pasted images, :time and :role.  ROLE is command as
-  `claude-reader--prompt' says, queued for one sent while Claude was
-  working, or nil.
-- text, Claude's reply: :text.
-- tool, a tool call: :block.
-- event, a subagent's report or a background task's notification: :text,
-  or nil for a subagent that finished, :name, that subagent's, :time, :role
-  and :report.  REPORT is (AGENT-ID . REPLY) or nil.  ROLE is result for a
-  report that starts no turn: one that Claude waited for, or one handed
-  back while it worked.  Any other event starts a turn, as a prompt does.
-- done, a turn's end, and interrupted, one by the user: :time."
+The kinds, and the keys of PLIST for each, are as follows.  The :time is an
+ISO 8601 time.
+
+`prompt' is what the user sent.
+  :text, :time
+  :images  the base64 data of the pasted images
+  :role    `command' for a command that starts no turn, `queued' for a
+           prompt sent while Claude was working, or nil
+`text' is Claude's reply.
+  :text
+`tool' is a tool call.
+  :block   the tool_use block
+`event' is a subagent's report, or the notification of a background task.
+  :time
+  :text    the text to show, or nil if :name is given instead
+  :name    the name or the type of the subagent that sent the report
+  :report  (AGENT-ID . REPLY), or nil
+  :role    `result' for a report that starts no turn, because Claude waited
+           for the report or was working.  Otherwise nil.
+`done' is the end of a turn, and `interrupted' an interruption by the user.
+  :time"
   (let* ((content (alist-get 'content (alist-get 'message entry)))
          (time (alist-get 'timestamp entry))
          (origin (alist-get 'origin entry))
@@ -678,7 +726,8 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
                                 (claude-reader--prompt
                                  content time
                                  (or (equal origin-kind "human")
-                                     ;; Claude's prompt to the subagent.
+                                     ;; The first message of a subagent's
+                                     ;; transcript is Claude's prompt.
                                      (and (alist-get 'isSidechain entry)
                                           (null (alist-get 'parentUuid entry))))))))
             (list (if (string-prefix-p "[Request interrupted by user"
