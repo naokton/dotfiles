@@ -5,35 +5,37 @@
 ;; Claude Code draws its TUI on a monospace grid, so its terminal buffer
 ;; cannot use `variable-pitch-mode'.  This package shows the conversation
 ;; of the Claude Code session running in a ghostel terminal in a separate
-;; `markdown-ts-view-mode' buffer, where prose can be variable-pitch.  The
-;; reader takes the terminal's window, and gives it back when it quits.
+;; `markdown-ts-view-mode' buffer, the reader, where prose can be
+;; variable-pitch.  The reader is shown in the terminal's window, and quitting
+;; the reader shows the terminal there again.
 ;;
-;; The session comes from ~/.claude/sessions/PID.json, which Claude Code
-;; keeps for its process: the terminal's foreground process gives PID, and
-;; the file's sessionId names the transcript, a JSONL file under
-;; ~/.claude/projects/.  A timer appends new transcript lines while the
-;; reader is shown, and follows the terminal to a new session after
-;; /clear or /resume.  The reader's mode line shows the program status
-;; Claude Code reports to the terminal, as ghostel's does.
+;; Claude Code writes the id of its session in ~/.claude/sessions/PID.json,
+;; where PID is the pid of the terminal's foreground process.  The transcript of
+;; the session is a JSONL file under ~/.claude/projects/, named after the id.
+;; A timer appends new transcript lines while the reader is shown.  After
+;; /clear or /resume, the reader shows the terminal's new session.  The
+;; reader's mode line shows the program status that Claude Code reports to the
+;; terminal, as the mode line of ghostel does.
 ;;
-;; A past session, opened from claude-reader-history.el, has no terminal
-;; until `claude-reader-show-terminal' resumes it in a new one.
+;; A past session, opened from claude-reader-history.el, has no terminal until
+;; `claude-reader-show-terminal' resumes the session in a new terminal.
 ;;
-;; A reader has the session's title in its name, as claude-reader-history's
-;; list shows it, and the name follows the title and the terminal's session.
+;; The buffer name of a reader has the title of the session, and changes when
+;; the title or the terminal's session changes.
 ;;
-;; Claude Code saves the fork that `claude-reader-btw' asks in as a session of
-;; its own, named "btw: QUESTION".
+;; `claude-reader-btw' asks a side question in a fork of the session.  Claude
+;; Code saves the fork as a separate session, named "btw: QUESTION".
 ;;
-;; A subagent's messages are in a transcript of its own, SESSION/subagents/
-;; agent-ID.jsonl next to the session's.  A subagent that hands its report
-;; back sends it as a message of its own, and the tool result or task
-;; notification of that subagent only points to the message.
+;; The messages of a subagent are in a separate transcript,
+;; SESSION/subagents/agent-ID.jsonl, next to the transcript of the session.
+;; Some subagents send their report to the session as a message.  The tool
+;; result or the task notification of such a subagent only says that the report
+;; came as a message.
 ;;
-;; The emacs-claude-reader mod of Claude Code, in .claude/skills of the
-;; dotfiles repository, saves the current model and effort and the context
-;; usage, for the mode line, and the rate limit usage, for the header line, in
-;; ~/.cache/claude-reader/SESSION-ID.json.
+;; The emacs-claude-reader mod of Claude Code, in .claude/skills of the dotfiles
+;; repository, saves data for the reader in
+;; ~/.cache/claude-reader/SESSION-ID.json.  The mode line shows the model, the
+;; effort and the context usage, and the header line the rate limit usage.
 
 ;;; Code:
 
@@ -50,7 +52,8 @@
 (declare-function ghostel-foreground-pid "ghostel")
 (declare-function ghostel-send-string "ghostel")
 (declare-function ghostel-status-mode-line "ghostel-status")
-;; A past session's reader can use these before ghostel is loaded.
+;; The reader of a past session can use these functions before ghostel is
+;; loaded.
 (autoload 'ghostel--file-uri-decode "ghostel")
 (autoload 'ghostel--goto-file-location "ghostel-links")
 (autoload 'ghostel-exec "ghostel")
@@ -66,7 +69,7 @@
 
 (defcustom claude-reader-show-tools t
   "When non-nil, show a one-line summary of each tool call.
-Its input and output can be opened below it."
+The input and output of a tool call can be opened below the summary."
   :type 'boolean)
 
 (defcustom claude-reader-image-max-width 600
@@ -83,7 +86,7 @@ A full-width character counts as two columns."
   :type 'natnum)
 
 (defcustom claude-reader-prompt-max-lines 10
-  "Lines that a folded prompt shows, or nil to fold none."
+  "Number of lines that a folded prompt shows, or nil to fold no prompts."
   :type '(choice (natnum :tag "Lines") (const :tag "Do not fold" nil)))
 
 (defcustom claude-reader-interval 1.0
@@ -109,7 +112,7 @@ A full-width character counts as two columns."
 
 (defface claude-reader-done '((t :inherit shadow :height 0.9))
   "Face for times and durations.
-They are the time above a prompt and the line that ends a turn.")
+Used for the time above a prompt, and for the line that ends a turn.")
 
 (defface claude-reader-rule
   '((t :inherit markdown-ts-thematic-break :overline t :extend t))
@@ -119,17 +122,17 @@ They are the time above a prompt and the line that ends a turn.")
   "Face for the lines below a table's header and between its rows.")
 
 (defface claude-reader-image '((t :box (:line-width 1 :color "gray60")))
-  "Face for the images the user pasted; its box draws their border.")
+  "Face for the images the user pasted.")
 
 (defface claude-reader-fold '((t :inherit shadow :height 0.9 :weight normal))
   "Face for the buttons on a long prompt, a report or a tool call.")
 
 (defface claude-reader-opened '((t :background "#eaf1fb" :extend t))
-  "Face for what can be opened, to set it apart from Claude's own text.
-That is a subagent's report, or the input and output of a tool call.")
+  "Face that sets opened text apart from Claude's own text.
+Used for a subagent's report, and for the input and output of a tool call.")
 
 (defconst claude-reader--prompt-columns 80
-  "Columns that count as one line of a prompt, whatever the window's width.")
+  "Columns that count as one line of a prompt, in windows of any width.")
 
 (defvar claude-reader--status-directory "~/.cache/claude-reader/"
   "Where the emacs-claude-reader mod saves the model and usage of each session.")
@@ -138,9 +141,9 @@ That is a subagent's report, or the input and output of a tool call.")
 
 (defvar-local claude-reader--terminal nil
   "The ghostel buffer whose Claude Code session this buffer shows.
-It is nil for a past session that was not resumed.")
+The value is nil for a past session that was not resumed.")
 (defvar-local claude-reader--session-id nil
-  "The id of the terminal's session, as its session file names it.")
+  "The id of the session in the terminal, from Claude Code's session file.")
 (defvar-local claude-reader--transcript nil
   "The transcript file shown, or nil before one is found.")
 (defvar-local claude-reader--title nil
@@ -148,26 +151,27 @@ It is nil for a past session that was not resumed.")
 (defvar-local claude-reader--offset 0
   "Bytes of `claude-reader--transcript' already shown.")
 (defvar-local claude-reader--last-kind nil
-  "Kind of the last part inserted.
-It is prompt, text, tool, event, done, interrupted or nil.")
+  "Kind of the last part inserted, or nil before one.
+The kinds are listed in `claude-reader--entry-parts'.")
 (defvar-local claude-reader--work-start nil
-  "When the prompt that started the last work was sent, as a Lisp time.")
+  "When the last work started, as a Lisp time.
+Work continues in a later turn if an event, not a prompt, starts that turn.")
 (defvar-local claude-reader--working nil
-  "Non-nil from a prompt until the turn that ends its work.")
+  "Non-nil during a turn, from the prompt or event that starts the turn.")
 (defvar-local claude-reader--prompts nil
   "The prompts in the buffer, the last first, as (START TITLE TIME TURN) lists.
-START is a marker, TITLE the start of the prompt's text, TIME the Lisp
-time it was sent, or nil, and TURN the fold that hides what follows the
-prompt, up to the next one.")
+START is a marker at the prompt, and TITLE is the start of the text.  TIME is
+when the prompt was sent, as a Lisp time, or nil.  TURN is the fold that
+hides the text between the prompt and the next prompt.")
 (defvar-local claude-reader--toggled nil
-  "What to keep open, or closed, when the transcript is redrawn.
+  "The folds that the user opened or closed, to restore after a redraw.
 Each element is the id of an open tool call, the uuid of an open prompt or
 report, or (turn . UUID) for a closed turn.")
 (defvar-local claude-reader--width nil
   "The width in columns that tables are fitted in, or nil before one is known.")
 (defvar-local claude-reader--mode-line-info nil
   "The session's model, effort and context usage, for the mode line, or nil.")
-;; The mode line keeps the text properties only of a risky variable.
+;; Without this, the mode line would ignore the text properties of the value.
 (put 'claude-reader--mode-line-info 'risky-local-variable t)
 (add-to-list 'mode-line-misc-info 'claude-reader--mode-line-info t)
 (defvar-local claude-reader--limits nil
@@ -178,13 +182,14 @@ report, or (turn . UUID) for a closed turn.")
   "The tokens of the conversation up to the last reply, or 0 before one.")
 (defvar-local claude-reader--work-context 0
   "What `claude-reader--context' was when the last work started.
-In the first work, it is what Claude read to write the first reply.")
+For the first work, the value is the tokens that Claude read to write the
+first reply.")
 (defvar-local claude-reader--last-uuid nil
   "The uuid of the last transcript entry read.")
 (defvar-local claude-reader--agent-id nil
   "The id of the subagent whose transcript this buffer shows, or nil.")
 (defvar-local claude-reader--session-directory nil
-  "In a subagent's reader, the working directory of the session's.")
+  "In a subagent's reader, the working directory of the session's reader.")
 
 ;;; Major mode
 
@@ -202,21 +207,22 @@ In the first work, it is what Claude read to write the first reply.")
   "<remap> <backward-button>" #'claude-reader-previous-button)
 
 (defun claude-reader--markdown-p (node)
-  "Return non-nil if the inline markup in NODE is to be parsed.
-It is not in tool and event lines, which are plain text, and table headers."
+  "Return non-nil if the inline markup in NODE should be parsed.
+Return nil in tool and event lines, which are plain text, and in table
+headers, which have their own faces."
   (let ((start (treesit-node-start node)))
     (not (or (get-text-property start 'claude-reader-plain)
              (get-text-property start 'claude-reader-table-header)))))
 
 (defun claude-reader--inline-range (node _offset)
-  "Return the range of the inline NODE, up to any table header in it."
+  "Return the range of the inline NODE, ending before any table header in NODE."
   (let ((beg (treesit-node-start node))
         (end (treesit-node-end node)))
     (cons beg (or (text-property-any beg end 'claude-reader-table-header t) end))))
 
 (defun claude-reader--fill-prefix (prefix)
   "Return PREFIX, the indent of wrapped lines, with the background of the line.
-PREFIX is nil in a code block, where the line's own indent is used."
+PREFIX is nil in a code block.  The indent of the line is then used."
   (let ((prefix (or prefix (and (looking-at adaptive-fill-regexp)
                                 (match-string 0))))
         (face (cond ((get-char-property (point) 'claude-reader-opened)
@@ -228,7 +234,8 @@ PREFIX is nil in a code block, where the line's own indent is used."
     prefix))
 
 (define-advice markdown-ts--fontify-code-block (:after (node &rest _) claude-reader)
-  "Put the background of code blocks below that of `claude-reader--mark-opened'."
+  "Put the background of code blocks below that of opened text.
+Opened text has an overlay with the priority -1, so use a lower priority."
   (when-let* (((derived-mode-p 'claude-reader-mode))
               (ov (cdr (get-char-property-and-overlay
                         (treesit-node-start node) 'markdown-ts-code-block))))
@@ -236,23 +243,27 @@ PREFIX is nil in a code block, where the line's own indent is used."
 
 (define-derived-mode claude-reader-mode markdown-ts-view-mode "Claude Reader"
   "Major mode for reading a Claude Code session's messages."
-  ;; The text is generated; undo would only keep copies of it.
+  ;; Disable undo, which would only keep copies of the generated text.
   (buffer-disable-undo)
   (visual-line-mode 1)
   ;; Disable folding by heading.  Such a fold would not stop at the next
   ;; prompt, because prompts are not headings.
   (outline-minor-mode -1)
   ;; Skip folded lines in `next-logical-line'.
-  ;; Turning `outline-minor-mode' off has set this to nil.
+  ;; Turning off `outline-minor-mode' has set `line-move-ignore-invisible' to
+  ;; nil.
   (setq-local line-move-ignore-invisible t)
   ;; Wrap Japanese text between characters, not only at spaces.
   (setq-local word-wrap-by-category t)
-  ;; font-lock manages `display' and `invisible', and would remove them.
+  ;; Use our own names for the `display' and `invisible' properties.  font-lock
+  ;; removes the properties with the standard names when it fontifies the text.
   (setq-local char-property-alias-alist
               (append '((display claude-reader-display)
                         (invisible claude-reader-invisible))
                       char-property-alias-alist))
-  ;; Replace the mode's first setting, which parses inline markup everywhere.
+  ;; Parse inline markup only where `claude-reader--markdown-p' allows.  The
+  ;; first setting of the parent mode parses inline markup everywhere, so
+  ;; replace that setting.
   (setq-local treesit-range-settings
               (append (treesit-range-rules
                        :embed 'markdown-inline :host 'markdown :local t
@@ -261,13 +272,17 @@ PREFIX is nil in a code block, where the line's own indent is used."
                           (:pred? claude-reader--markdown-p @markdown-inline))))
                       (cdr treesit-range-settings)))
   (font-lock-add-keywords nil '((claude-reader--fontify-table-headers)) 'append)
-  ;; Redisplay evaluates it with the window selected, so point is the window's.
+  ;; Each window that shows the reader has its own header line.  Redisplay
+  ;; selects the window before the evaluation, so point is the window's point.
   (setq-local header-line-format '(:eval (claude-reader--header-line)))
   (setq-local imenu-create-index-function #'claude-reader--imenu-index)
-  ;; Outermost, as a mode hook may set the prefix's face.
+  ;; A function that a mode hook adds can also set the face of the prefix.  With
+  ;; depth -100, `claude-reader--fill-prefix' runs after such a function, and
+  ;; adds the background to the final prefix.
   (add-function :filter-return (local 'adaptive-fill-function)
                 #'claude-reader--fill-prefix '((depth . -100)))
-  ;; After `center-margin-mode', which sets the margins there.
+  ;; With depth 90, fit the tables after `center-margin-mode' sets the margins
+  ;; in the same hook.  The width of the tables depends on the margins.
   (add-hook 'window-size-change-functions #'claude-reader--wrap-tables 90 t)
   (add-hook 'text-scale-mode-hook #'claude-reader--rewrap-tables nil t))
 
@@ -306,7 +321,9 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
               (let* ((session (claude-reader--read-json file))
                      (pid (alist-get 'pid session)))
                 (and (equal id (alist-get 'sessionId session))
-                     ;; A killed process leaves its file, and its pid is reused.
+                     ;; Check that the process is Claude Code.  The session
+                     ;; file of a killed Claude Code remains, and another
+                     ;; process can get the same pid.
                      (string-match-p "claude" (or (alist-get 'args (process-attributes pid))
                                                   ""))
                      pid)))
@@ -314,13 +331,15 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
              (expand-file-name "sessions/*.json" claude-reader-directory))))
 
 (defun claude-reader--find-transcript (id)
-  "Return the transcript file of the session ID."
+  "Return the transcript file of the session ID, or nil."
   (car (file-expand-wildcards
         (expand-file-name (format "projects/*/%s.jsonl" id)
                           claude-reader-directory))))
 
 (defun claude-reader--agent-file (id extension)
-  "Return the file of the subagent ID, or of a subagent's own, with EXTENSION."
+  "Return the name of the file with EXTENSION for the subagent ID.
+All subagents of a session, including those that a subagent started, have
+their files in the same directory."
   (expand-file-name (format "agent-%s%s" id extension)
                     (if claude-reader--agent-id
                         (file-name-directory claude-reader--transcript)
@@ -333,7 +352,8 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
              (claude-reader--read-json (claude-reader--agent-file id ".meta.json"))))
 
 (defun claude-reader--agent-directory (id)
-  "Return the subagent ID's worktree, or its starter's directory if it has none."
+  "Return the worktree of the subagent ID.
+If the subagent has none, return the directory of the agent that started it."
   (let ((worktree (claude-reader--agent-info id 'worktreePath))
         (parent (claude-reader--agent-info id 'parentAgentId)))
     (cond ((and worktree (file-directory-p worktree))
@@ -349,21 +369,23 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
 
 (defun claude-reader--read-entries (file offset size)
   "Return (ENTRIES . NEW-OFFSET) for the lines of FILE from byte OFFSET to SIZE.
-SIZE is nil for all of them.
-ENTRIES are the complete lines parsed as JSON, without malformed ones.
-A partly written last line is left for the next read."
+SIZE is the byte position to stop at, or nil for the end of FILE.  ENTRIES
+are the lines parsed as JSON, without malformed lines.  NEW-OFFSET is before
+a last line that is only partly written, so that the next read starts with
+that line."
   (with-temp-buffer
     (set-buffer-multibyte nil)
     (insert-file-contents-literally file nil offset size)
     (goto-char (point-max))
     (if (not (search-backward "\n" nil t))
         (cons nil offset)
-      ;; In a unibyte buffer, position N follows byte N - 1.
+      ;; The buffer is unibyte, so END - 1 bytes are before the position END.
       (let ((end (1+ (point)))
             (entries nil))
         (goto-char (point-min))
-        ;; `json-parse-buffer' decodes UTF-8 itself, so the lines, some of
-        ;; them megabytes of tool output, are never copied into strings.
+        ;; Parse the lines in the buffer.  Some lines have megabytes of tool
+        ;; output, and would be slow to copy into strings.  The buffer needs no
+        ;; decoding, because `json-parse-buffer' decodes UTF-8.
         (while (progn (skip-chars-forward "\n") (< (point) end))
           (let ((start (point)))
             (condition-case nil
@@ -380,20 +402,23 @@ A partly written last line is left for the next read."
 
 (defconst claude-reader--title-fields
   '(("custom-title" . customTitle) ("ai-title" . aiTitle) ("last-prompt" . lastPrompt))
-  "Alist from the types of entries that hold a title to its field, best first.")
+  "Alist of (TYPE . FIELD), the best type of title first.
+An entry of TYPE has a title in FIELD.")
 
 (defun claude-reader--title-rank (type)
-  "Return the rank of titles in entries of TYPE, 0 if they hold none."
+  "Return the rank of titles in entries of TYPE, or 0 if they have none.
+A better title has a higher rank."
   (length (member type (mapcar #'car claude-reader--title-fields))))
 
 (defun claude-reader--newer-title (title entry)
-  "Return the title that ENTRY gives its session, or TITLE if it has none.
-A title is (RANK . TEXT), and one of a lower rank does not replace TITLE."
+  "Return the session's title in ENTRY, or TITLE if ENTRY has none.
+A title is (RANK . TEXT).  Also return TITLE if the title in ENTRY has a
+lower rank."
   (let* ((type (alist-get 'type entry))
          (rank (claude-reader--title-rank type))
          (field (cdr (assoc type claude-reader--title-fields)))
          (text (and field (alist-get field entry))))
-    ;; Claude Code also writes empty custom titles.
+    ;; Ignore empty titles.  Claude Code can write an empty custom title.
     (if (and text (not (string-blank-p text)) (>= rank (or (car title) 0)))
         (cons rank (truncate-string-to-width
                     (string-clean-whitespace text) 100 nil nil "…"))
@@ -402,19 +427,19 @@ A title is (RANK . TEXT), and one of a lower rank does not replace TITLE."
 (defun claude-reader--entry-model (entry)
   (when-let* (((equal (alist-get 'type entry) "assistant"))
               (id (alist-get 'model (alist-get 'message entry)))
-              ;; Recorded for an API error.
+              ;; Claude Code records an API error as a message of this model.
               ((not (equal id "<synthetic>"))))
-    ;; Claude Code before 2.1.212 did not record the effort.
+    ;; The effort is nil if Claude Code was older than 2.1.212.
     (claude-reader--format-model id (alist-get 'effort entry))))
 
 (defun claude-reader--entry-context (entry)
   "Return (READ . TOTAL) if ENTRY is Claude's message, or nil.
-READ is the tokens of the conversation that Claude read to write it, the
-system prompt included, and TOTAL counts what Claude wrote too."
+READ is the number of tokens that Claude read to write the message,
+including the system prompt.  TOTAL also includes the tokens of the message."
   (let-alist (alist-get 'usage (alist-get 'message entry))
     (let ((read (+ (or .input_tokens 0) (or .cache_read_input_tokens 0)
                    (or .cache_creation_input_tokens 0))))
-      ;; It is 0 for an API error.
+      ;; An API error is recorded with 0 tokens.
       (when (> read 0)
         (cons read (+ read (or .output_tokens 0)))))))
 
@@ -434,17 +459,21 @@ system prompt included, and TOTAL counts what Claude wrote too."
 
 ;;; Branches
 
-;; The transcript is a tree: each entry names its parent.  When the user
-;; edits a prompt or rewinds, the new prompt's parent is an earlier
-;; entry, and the entries after that one stay in the file, left.
+;; The transcript is a tree, in which each entry has the uuid of its parent.
+;; When the user edits a prompt or rewinds, the parent of the new prompt is an
+;; earlier entry.  The entries between the parent and the new prompt stay in the
+;; file, but are no longer part of the conversation.
 
 (defun claude-reader--branch-parents (entries last)
   "Return (PARENTS . LAST) for ENTRIES, which follow the entry whose uuid is LAST.
-PARENTS has, for each entry, the parent it starts a branch from, root
-for a new first prompt, which has no parent, or nil; and the LAST
-returned is the uuid of the last entry.
-A prompt starts a branch when its parent is not the last entry.  The
-results of parallel tool calls do not: each follows its own call."
+PARENTS has an element for each entry.  If the entry starts a branch, the
+element is the uuid of the entry's parent, or `root' for a new first
+prompt, which has no parent.  Otherwise the element is nil.  The returned
+LAST is the uuid of the last entry.
+
+A prompt starts a branch if its parent is not the entry before the prompt.
+The result of a tool call never starts a branch.  The parent of the result
+is the call, and with parallel calls, other entries can be between the two."
   (cons (mapcar (lambda (entry)
                   (when-let* ((uuid (alist-get 'uuid entry)))
                     (let ((parent (alist-get 'parentUuid entry)))
@@ -459,14 +488,14 @@ results of parallel tool calls do not: each follows its own call."
         last))
 
 (defun claude-reader--current-entries (entries parents)
-  "Return ENTRIES, a transcript from its start, without the branches left.
-PARENTS are their branch parents, as `claude-reader--branch-parents'
-returns them.  A prompt that starts a branch drops the entries after its
-parent."
+  "Return ENTRIES without the branches that the user discarded.
+ENTRIES must begin at the start of a transcript.  PARENTS are the parents
+that `claude-reader--branch-parents' returned for ENTRIES."
   (let ((positions (make-hash-table :test #'equal))
         (kept nil)
         (i 0))
-    ;; The parent of a new first prompt is before every entry.
+    ;; A new first prompt, whose parent is `root', discards all entries before
+    ;; it.
     (puthash 'root -1 positions)
     (seq-mapn (lambda (entry parent)
                 (when-let* ((pos (and parent (gethash parent positions))))
@@ -483,14 +512,15 @@ parent."
 
 (defun claude-reader--prompt (content time human &optional role)
   "Return the prompt part for what the user sent in CONTENT at TIME.
-A slash command, recorded in <command-name> and <command-args> tags,
-becomes its command line, and a shell command typed after `!', recorded
-in <bash-input>, becomes `! COMMAND'.  Unless given, ROLE is command for a
-slash command that Claude Code runs itself, as /theme, which starts no
-turn; unlike a skill's, its message is not marked as HUMAN.  Return nil if
-the user sent nothing: tool results, <system-reminder> blocks the harness
-attaches and, unless HUMAN says the user typed the message, harness
-messages such as <local-command-stdout> are not the user's."
+HUMAN is non-nil if the message is known to be a prompt.  Return nil if
+CONTENT has only tool results or <system-reminder> blocks, or, unless HUMAN
+is non-nil, output such as <local-command-stdout>.
+
+The text of a slash command is its command line, and the text of a shell
+command typed after `!' is `! COMMAND'.  If ROLE is nil, a slash command
+that is not HUMAN gets the role command.  Claude Code runs such a command,
+for example /theme, without starting a turn.  A slash command that runs a
+skill starts a turn, and is HUMAN."
   (unless (claude-reader--has-block-p content "tool_result")
     (let* ((blocks (if (stringp content)
                        (list `((type . "text") (text . ,content)))
@@ -518,7 +548,8 @@ messages such as <local-command-stdout> are not the user's."
                                     "<command-args>\\(\\(?:.\\|\n\\)*?\\)</command-args>"
                                     text)
                                    (match-string 1 text)))))))
-      ;; As code, or the shell's * and _ would be Markdown.
+      ;; Show a shell command as code, so that * and _ are not read as
+      ;; Markdown.
       (when (string-match "\\`<bash-input>\\(\\(?:.\\|\n\\)*\\)</bash-input>\\'" text)
         (setq text (format "`! %s`" (string-trim (match-string 1 text)))))
       (unless (or (and (not human) (string-prefix-p "<" text))
@@ -531,14 +562,15 @@ messages such as <local-command-stdout> are not the user's."
                   (string-replace "&gt;" ">" (string-replace "&lt;" "<" text))))
 
 (defun claude-reader--handed-back-p (reply)
-  "Return non-nil if REPLY only says that the report came as a message."
+  "Return non-nil if REPLY only says that the report came as another message."
   (string-prefix-p "This agent's report was delivered to you as a message from"
                    reply))
 
 (defun claude-reader--handback-report (origin)
-  "Return the report that ORIGIN's message hands back, or nil."
+  "Return the subagent's report in ORIGIN, the origin of a message, or nil."
   (or (alist-get 'handbackReportText origin)
-      ;; Claude Code 2.1.296 has it only in the message, indented.
+      ;; Claude Code 2.1.296 records the report only in the text of the message,
+      ;; indented by two spaces.
       (when-let* ((body (alist-get 'body origin))
                   (head "The report follows:\n")
                   (beg (string-search head body)))
@@ -546,21 +578,23 @@ messages such as <local-command-stdout> are not the user's."
                                   (substring body (+ beg (length head)))))))
 
 (defun claude-reader--handback (origin time role)
-  "Return the event part for ORIGIN's message if it hands back a report.
-The message came at TIME, and ROLE is as `claude-reader--entry-parts' says."
+  "Return the event part for a message from ORIGIN, or nil.
+Return nil if the message is not a subagent's report.  The message came at
+TIME, and ROLE is a role of an event in `claude-reader--entry-parts'."
   (when-let* (((alist-get 'handback origin))
               (id (alist-get 'from origin)))
     (list 'event
           :name (alist-get 'name origin)
           :time time
           :role role
-          ;; Without the report, the conversation can still be opened.
+          ;; If the report is not found, keep ID, to let the user open the
+          ;; subagent's conversation.
           :report (cons id (string-trim
                             (or (claude-reader--handback-report origin) ""))))))
 
 (defun claude-reader--notification (text time)
   "Return the event part for a task notification TEXT that came at TIME.
-Return nil for one whose report came as a message."
+Return nil if the report of the task came as another message."
   (let* ((field (lambda (tag)
                   (when-let* ((open (format "<%s>" tag))
                               (beg (string-search open text))
@@ -574,14 +608,16 @@ Return nil for one whose report came as a message."
       (list 'event
             :text summary
             :time time
-            ;; A subagent that failed may have no reply, and a background
-            ;; command has an id too.
+            ;; Keep the id of a subagent even without a reply, which a failed
+            ;; subagent may not have.  A background command also has an id, but
+            ;; no conversation to open.
             :report (when (and id (or (not (string-empty-p reply))
                                       (string-prefix-p "Agent \"" summary)))
                       (cons id reply))))))
 
 (defun claude-reader--agent-result (result time)
-  "Return the event part for RESULT, a toolUseResult, if it is a subagent's."
+  "Return the event part for RESULT, a toolUseResult, or nil.
+Return nil if RESULT is not a subagent's report."
   (when-let* (((consp result))
               ((equal (alist-get 'status result) "completed"))
               (id (alist-get 'agentId result))
@@ -597,7 +633,7 @@ Return nil for one whose report came as a message."
 
 (defun claude-reader--queued-part (attachment time)
   "Return the part for a message that came at TIME while Claude was working.
-Return nil if ATTACHMENT is not one, or one that is not shown."
+Return nil if ATTACHMENT is not such a message, or should not be shown."
   (let* ((mode (alist-get 'commandMode attachment))
          (prompt (alist-get 'prompt attachment))
          (origin (alist-get 'origin attachment))
@@ -606,7 +642,7 @@ Return nil if ATTACHMENT is not one, or one that is not shown."
     (when (equal (alist-get 'type attachment) "queued_command")
       (cond ((claude-reader--handback origin time 'result))
             ((and (equal mode "task-notification") (stringp prompt))
-             ;; Of these, show only subagents' reports.
+             ;; Show a task notification only if it has a report.
              (let ((event (claude-reader--notification prompt time)))
                (and (plist-get (cdr event) :report) event)))
             (t (claude-reader--prompt prompt time human 'queued))))))
@@ -615,8 +651,9 @@ Return nil if ATTACHMENT is not one, or one that is not shown."
   "Return the part to show for BLOCK of Claude's message ENTRY, or nil."
   (pcase (alist-get 'type block)
     ((or "text"
-         ;; A progress update Claude writes while it works, which the TUI
-         ;; shows as a "summary".  Other thinking is empty.
+         ;; Show the progress updates that Claude writes while working.  Claude
+         ;; Code records a progress update as thinking, in an entry that has
+         ;; staysIfReplyIsCut.
          (and "thinking" (guard (alist-get 'staysIfReplyIsCut entry))))
      (let ((text (string-trim (or (alist-get 'text block)
                                   (alist-get 'thinking block)
@@ -624,35 +661,46 @@ Return nil if ATTACHMENT is not one, or one that is not shown."
        (unless (string-empty-p text) (list 'text :text text))))
     ("tool_use"
      (if (equal (alist-get 'name block) "SubagentHandback")
-         ;; A subagent's report, which its conversation ends with.
+         ;; A subagent hands back its report with this tool call.  Show the
+         ;; report as the last text of the subagent's conversation.
          (when-let* ((report (alist-get 'message (alist-get 'input block))))
            (list 'text :text (string-trim report)))
        (list 'tool :block block)))))
 
 (defun claude-reader--turn-end-p (entry)
   "Return non-nil if ENTRY, Claude's message, ends a turn.
-Claude Code records the end itself, as turn_duration, only in its TUI."
+Claude Code also records a turn_duration entry at the end of a turn, but
+only when it runs in its TUI."
   (let ((message (alist-get 'message entry)))
     (and (or (equal (alist-get 'stop_reason message) "end_turn")
              (alist-get 'isApiErrorMessage entry))
-         ;; A message's thinking has an entry of its own, before the text's.
+         ;; The thinking of a message is in a separate entry, before the entry
+         ;; with the text.  Require text, to find the end only once.
          (claude-reader--has-block-p (alist-get 'content message) "text"))))
 
 (defun claude-reader--entry-parts (entry)
   "Return the parts of transcript ENTRY to show, as (KIND . PLIST) lists.
-KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
-- prompt, what the user sent: :text, :images, the base64 data of the
-  pasted images, :time and :role.  ROLE is command as
-  `claude-reader--prompt' says, queued for one sent while Claude was
-  working, or nil.
-- text, Claude's reply: :text.
-- tool, a tool call: :block.
-- event, a subagent's report or a background task's notification: :text,
-  or nil for a subagent that finished, :name, that subagent's, :time, :role
-  and :report.  REPORT is (AGENT-ID . REPLY) or nil.  ROLE is result for a
-  report that starts no turn: one that Claude waited for, or one handed
-  back while it worked.  Any other event starts a turn, as a prompt does.
-- done, a turn's end, and interrupted, one by the user: :time."
+The kinds, and the keys of PLIST for each, are as follows.  The :time is an
+ISO 8601 time.
+
+`prompt' is what the user sent.
+  :text, :time
+  :images  the base64 data of the pasted images
+  :role    `command' for a command that starts no turn, `queued' for a
+           prompt sent while Claude was working, or nil
+`text' is Claude's reply.
+  :text
+`tool' is a tool call.
+  :block   the tool_use block
+`event' is a subagent's report, or the notification of a background task.
+  :time
+  :text    the text to show, or nil if :name is given instead
+  :name    the name or the type of the subagent that sent the report
+  :report  (AGENT-ID . REPLY), or nil
+  :role    `result' for a report that starts no turn, because Claude waited
+           for the report or was working.  Otherwise nil.
+`done' is the end of a turn, and `interrupted' an interruption by the user.
+  :time"
   (let* ((content (alist-get 'content (alist-get 'message entry)))
          (time (alist-get 'timestamp entry))
          (origin (alist-get 'origin entry))
@@ -678,7 +726,8 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
                                 (claude-reader--prompt
                                  content time
                                  (or (equal origin-kind "human")
-                                     ;; Claude's prompt to the subagent.
+                                     ;; The first message of a subagent's
+                                     ;; transcript is Claude's prompt.
                                      (and (alist-get 'isSidechain entry)
                                           (null (alist-get 'parentUuid entry))))))))
             (list (if (string-prefix-p "[Request interrupted by user"
@@ -698,29 +747,34 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
 
 ;;; Tables
 
-;; `markdown-ts-view-mode' shows a table as its source in `fixed-pitch',
-;; without aligning the columns, and `markdown-ts-table-align-table' counts
-;; characters, not columns, so it misaligns CJK text.  Even padded to
-;; `string-width', a row drifts when a glyph is not exactly as wide as the
-;; columns it counts for, as CJK fallback fonts often are.  So the padding
-;; before each pipe is also displayed as a space stretching to the pipe's
-;; column, which puts every pipe on the grid whatever the fonts.
+;; `markdown-ts-view-mode' shows the source of a table, without aligning the
+;; columns.  `markdown-ts-table-align-table' cannot align CJK text, because it
+;; counts characters, not columns.  Padding each cell to its `string-width' is
+;; not enough either, because a CJK character is often not exactly as wide as
+;; two columns.  So the reader pads the cells with spaces, and displays the
+;; spaces before each pipe as one space that stretches to the pipe's column.
 ;;
-;; A table wider than the window has its cells wrapped: a row becomes
-;; several, with a row of dashes between rows.  The table keeps its cells
-;; in a text property, to be wrapped again when the width changes.
-;; Markdown allows a header only one line, so the parser takes all but the last
-;; line of a wrapped header for a paragraph, along with any text right above.
-;; So the inline parser skips headers, and font-lock gives them their faces.
+;; The pipes are displayed as spaces, and the rows of dashes as lines.  The
+;; text of the buffer keeps both, so a copied table is still Markdown.
 ;;
-;; A CJK font's lines are often taller than the others, which would make the
-;; rows uneven, so its characters are displayed smaller, as agent-shell does,
-;; and cells are wrapped and padded by the width they have then.
-;; Pipes are displayed as spaces, and rows of dashes as lines.  The text keeps
-;; both, so a copied table is still Markdown.
+;; The lines of a CJK font are often taller than those of other fonts, which
+;; would make the height of the rows uneven.  So CJK characters are displayed
+;; smaller, and cells are wrapped and padded by the width of the smaller
+;; characters.
 ;;
-;; The markdown grammar has no inline markup in cells, so the mode would
-;; show the source of a link in one.
+;; The cells of a table wider than the window are wrapped.  A row then takes
+;; several lines, and a row of dashes separates the rows.  The table keeps its
+;; Markdown lines in a text property, to be wrapped again when the window's
+;; width changes, and to be quoted.
+;;
+;; In Markdown, the header of a table is a single line.  If a header is wrapped,
+;; the parser takes all its lines but the last for a paragraph, together with
+;; any text right above.  The header would then look like a paragraph, so the
+;; inline parser skips headers, and font-lock puts the header faces on them.
+;;
+;; The markdown grammar parses no inline markup in cells, so the mode would show
+;; the source of a link there.  The reader replaces the source with the text of
+;; the link, and makes the text a button.
 
 (defconst claude-reader--link-query
   (treesit-query-compile
@@ -736,12 +790,15 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
                                                     start (point)))))))
 
 (defun claude-reader--cell-links (cell)
-  "Return CELL with only the text of its links, marked with `claude-reader-link'."
+  "Return CELL with each link replaced by its text.
+The text has the destination of the link as `claude-reader-link'."
   (if (not (string-match-p ":\\|](" cell))
       cell
     (with-current-buffer (get-buffer-create " *claude-reader-cell*" t)
       (erase-buffer)
-      ;; The grammar takes $...$ as math, with no links in it.
+      ;; Replace each $ with another character of the same length, only to
+      ;; find the links.  The grammar takes the text between two $ for math, and
+      ;; finds no links there.
       (insert (string-replace "$" "_" cell))
       (let ((links
              (and (string-search "](" cell)
@@ -752,7 +809,8 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
             (rest (point-max)))
         (erase-buffer)
         (insert cell)
-        ;; From the last, so the positions of the others stay valid.
+        ;; Start from the last link, so that the positions of the other links
+        ;; stay valid.
         (pcase-dolist (`((,beg . ,end) (,text-beg . ,text-end) (,dest-beg . ,dest-end))
                        (nreverse links))
           (claude-reader--mark-urls end rest)
@@ -769,7 +827,8 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
       (buffer-string))))
 
 (defun claude-reader--split-row (line)
-  "Return the trimmed cells of the table row LINE."
+  "Return the trimmed cells of the table row LINE.
+Each cell is converted by `claude-reader--cell-links'."
   (let ((row (replace-regexp-in-string "\\\\|" "\0" (string-trim line) t t)))
     (setq row (string-remove-suffix "|" (string-remove-prefix "|" row)))
     (mapcar (lambda (cell)
@@ -778,7 +837,8 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
             (split-string row "|"))))
 
 (defvar claude-reader--cjk-ratio 1
-  "The displayed width of CJK characters, relative to their `string-width'.")
+  "The displayed width of CJK characters, relative to their `string-width'.
+The value is bound for each table by `claude-reader--format-table'.")
 
 (defun claude-reader--columns (text)
   "Return the width in columns, maybe a fraction, that TEXT is displayed in."
@@ -788,14 +848,16 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
 
 (defun claude-reader--space-to (n column)
   "Return N spaces, displayed as one that stretches to COLUMN."
-  ;; In widths of the font, as a bare number would ignore `text-scale-mode'.
+  ;; Give COLUMN in widths of the font.  A bare number would ignore the size set
+  ;; by `text-scale-mode'.
   (propertize (make-string n ?\s)
               'claude-reader-display `(space :align-to (,column . width))))
 
 (defun claude-reader--pad (text width chars align column)
   "Return TEXT padded with spaces, and one more space on each side.
-CHARS is the padded width by `string-width', and WIDTH the width it is
-displayed in, from COLUMN.  ALIGN is left, right, center or unspecified."
+CHARS is the `string-width' to pad TEXT to, for when the text is copied.
+WIDTH is the width to display TEXT in, starting at COLUMN.
+ALIGN is left, right, center or unspecified."
   (let* ((part (pcase align ('right 1) ('center 0.5) (_ 0)))
          (gap (max 0 (- chars (string-width text))))
          (left (floor (* part gap)))
@@ -805,7 +867,7 @@ displayed in, from COLUMN.  ALIGN is left, right, center or unspecified."
             (claude-reader--space-to (- (1+ gap) left) (+ column width 1)))))
 
 (defun claude-reader--fit-widths (widths width)
-  "Return the column WIDTHS, the widest reduced until the table fits in WIDTH.
+  "Return the column WIDTHS, with the widest reduced to fit the table in WIDTH.
 No column is reduced below 8, even if the table does not fit then."
   (let ((room (- width 1 (* 3 (length widths))))
         (cap (apply #'max widths))
@@ -817,22 +879,23 @@ No column is reduced below 8, even if the table does not fit then."
 
 (defun claude-reader--wrap-cell (text width)
   "Return the cell TEXT as a list of lines displayed in at most WIDTH columns.
-Break it at spaces and between Japanese characters, or else in a word."
+Break TEXT at spaces and between Japanese characters, or else in a word."
   (if (<= (claude-reader--columns text) width)
       (list text)
     (with-temp-buffer
       (insert text)
       (goto-char (point-min))
-      ;; Not `fill-region', which counts a CJK character as two columns.
+      ;; Do not use `fill-region', which counts a CJK character as two
+      ;; columns.
       (let ((kinsoku-limit 1)
-            ;; Else no line ends after a period with one space.
+            ;; Allow a line to end after a period with only one space.
             (sentence-end-double-space nil)
             (lines nil))
         (while (not (eobp))
           (let ((beg (point))
                 (room width))
             (while-let ((char (char-after))
-                        ;; Not `claude-reader--columns', too slow per character.
+                        ;; `claude-reader--columns' would be too slow here.
                         (left (- room (* (char-width char)
                                          (if (aref (char-category-set char) ?|)
                                              claude-reader--cjk-ratio
@@ -842,8 +905,8 @@ Break it at spaces and between Japanese characters, or else in a word."
               (forward-char 1))
             (unless (eobp)
               (let ((end (point)))
-                ;; Kinsoku may otherwise make a line longer than WIDTH, to
-                ;; keep a 、 off the start of the next.
+                ;; Do not go past END.  To keep a 、 off the start of the next
+                ;; line, `fill-move-to-break-point' can move beyond WIDTH.
                 (setq fill-column (current-column))
                 (forward-char 1)
                 (fill-move-to-break-point beg)
@@ -855,10 +918,10 @@ Break it at spaces and between Japanese characters, or else in a word."
 
 (defun claude-reader--format-row (cells widths chars &optional aligns)
   "Return the table row of CELLS, aligned, with its cells wrapped to WIDTHS.
-It is several lines if a cell is.  CHARS are the columns' widths by
-`string-width', and ALIGNS their alignments.
-The parser ends a table at a row of spaces, so an empty row gets a
-no-break space, displayed as padding too."
+The row has several lines if a cell is wrapped.  CHARS are the widths of the
+columns by `string-width', and ALIGNS are their alignments."
+  ;; Put a no-break space in an empty row, because the parser would end the
+  ;; table at a row of spaces.  The no-break space is displayed as padding.
   (when (seq-every-p #'string-empty-p cells)
     (setq cells (list (propertize "\u00a0"
                                   'claude-reader-display '(space :align-to (3 . width))))
@@ -885,19 +948,21 @@ no-break space, displayed as padding too."
 (defun claude-reader--draw-rule (row widths char)
   "Return the table row ROW displayed as a line of CHAR across the column WIDTHS."
   (concat
-   ;; Stretched, not shown as a space: a line wider than the window would wrap
-   ;; there, leaving an empty line above.
+   ;; Stretch the first character, and do not display it as " ".  A line wider
+   ;; than the window would wrap after the space, and leave an empty line above.
    (propertize (substring row 0 1) 'claude-reader-display '(space :width (1 . width)))
    (propertize (substring row 1) 'claude-reader-display
                (propertize
-                ;; Two spaces and a pipe per column, but the last pipe.
+                ;; Each column also has two spaces and a pipe.  Leave out the
+                ;; last pipe.
                 (make-string (+ (apply #'+ widths) (* 3 (length widths)) -1) char)
                 'face 'claude-reader-table-rule))))
 
 (defun claude-reader--row-rule (widths chars)
   "Return the dashes between the rows of a wrapped table, displayed as a line."
   (claude-reader--draw-rule
-   ;; With spaces, or the parser takes the row above for a header.
+   ;; Put spaces between the dashes.  Otherwise the parser would take the row
+   ;; above for a header.
    (claude-reader--format-row
     (mapcar (lambda (width)
               (string-join (make-list (/ (1+ width) 2) "-") " "))
@@ -906,20 +971,24 @@ no-break space, displayed as padding too."
    widths ?─))
 
 (defun claude-reader--height (scale)
-  ;; A bare number would be relative to the default face, which
-  ;; `text-scale-mode' changes but a `fixed-pitch' with its own size ignores.
+  ;; Multiply the height of the current face.  A bare number would multiply the
+  ;; height of the default face, which `text-scale-mode' changes.  A
+  ;; `fixed-pitch' face with its own size does not follow that change.
   `(height (* ,scale height)))
 
 (defun claude-reader--text-size (text &optional scale)
-  "Return the width and height in pixels of TEXT in a table, its font times SCALE."
+  "Return the width and height in pixels of TEXT in a table.
+If SCALE is non-nil, the font size of TEXT is multiplied by SCALE."
   (let ((remapping face-remapping-alist))
     (with-temp-buffer
-      ;; `variable-pitch-mode' changes the font of CJK text in tables too.
+      ;; Use the reader's remapping, because `variable-pitch-mode' also changes
+      ;; the font of CJK text in tables.
       (setq-local face-remapping-alist remapping)
       (insert (propertize text 'face 'fixed-pitch
                           'display (and scale (claude-reader--height scale))))
       (let ((size (buffer-text-pixel-size)))
-        ;; It leaves out what the window has scrolled of its top line.
+        ;; `buffer-text-pixel-size' does not count the part of the top line that
+        ;; the window has scrolled out of view, so add that part.
         (cons (car size) (+ (cdr size) (window-vscroll nil t)))))))
 
 (defun claude-reader--scale-cjk (table scale)
@@ -947,11 +1016,12 @@ no-break space, displayed as padding too."
 
 (defun claude-reader--format-table (lines &optional width)
   "Return the table of the Markdown LINES aligned, and wrapped to WIDTH if non-nil.
-WIDTH is in columns of the unscaled font."
+The second of LINES is the row of dashes.
+WIDTH is in columns of the font before `text-scale-mode' changes its size."
   (let* ((rows (mapcar #'claude-reader--split-row lines))
          (latin (claude-reader--text-size "a"))
          (scale (/ (float (cdr latin)) (cdr (claude-reader--text-size "あ"))))
-         ;; Nil if they are as tall already.
+         ;; Do not scale CJK characters that are not taller.
          (scale (and (< scale 1) scale))
          (claude-reader--cjk-ratio
           (/ (car (claude-reader--text-size "あ" scale)) 2.0 (car latin)))
@@ -976,7 +1046,7 @@ WIDTH is in columns of the unscaled font."
                      (claude-reader--fit-widths
                       widths (floor (* width (frame-char-width)) (car latin)))
                    widths))
-         ;; By `string-width', to align the text too, for when it is copied.
+         ;; Also align the text by `string-width', for when the table is copied.
          (chars (seq-mapn (lambda (width chars)
                             (min chars
                                  (ceiling width (min 1 claude-reader--cjk-ratio))))
@@ -1005,7 +1075,7 @@ WIDTH is in columns of the unscaled font."
 ;;; Buttons
 
 (defun claude-reader--select-clicked-window ()
-  ;; `push-button' does not select the window clicked.
+  ;; `push-button' does not select the window that was clicked.
   (when (mouse-event-p last-command-event)
     (select-window (posn-window (event-start last-command-event)))))
 
@@ -1017,14 +1087,15 @@ WIDTH is in columns of the unscaled font."
          'help-echo help
          'face 'claude-reader-fold
          'follow-link t
-         ;; Above the part's overlay and its face.
+         ;; Show the button's face above the face of the overlay around it.
          'priority 1
          properties))
 
 (defun claude-reader-next-button (n)
   "Move to the Nth next button that no fold hides."
   (interactive "p")
-  ;; Point would move out of a button that starts with hidden markup.
+  ;; Keep point on the button.  If the button starts with hidden markup, Emacs
+  ;; would move point out of the button after the command.
   (setq disable-point-adjustment t)
   (dotimes (_ (abs n))
     (let ((start (point))
@@ -1045,23 +1116,27 @@ WIDTH is in columns of the unscaled font."
 
 ;;; Links
 
-;; `markdown-ts-mode' passes a link's destination to `find-file' as is, so
-;; a file:LINE, file#heading or file:// link opens a new empty file, and
-;; it links no file name in plain text or code.  The reader opens files
-;; itself, in a window other than its own.
+;; `markdown-ts-mode' passes the destination of a link to `find-file'
+;; unchanged, so a file:LINE, file#heading or file:// link opens a new empty
+;; file.  The mode also makes no links from file names in plain text or code.
+;; So the reader makes links from file names, and opens the files of all links
+;; itself, in another window.
 
 (defconst claude-reader--file-regexp
   (concat "\\(?:^\\|[^[:alnum:]_./~-]\\)"
           "\\([~[:alnum:]_.-]*/[^] \t\n:\"<>(){}[`'、。，．）」』]*"
           "[^] \t\n:\"<>(){}[`'.,;!?、。，．）」』]\\)"
           "\\(?::\\([0-9]+\\)\\(?::\\([0-9]+\\)\\)?\\)?")
-  "Regexp matching a file name, group 1, with an optional :LINE[:COL].
-The name is as in `ghostel-file-detection-path-regex', but also ends at
-Japanese punctuation.")
+  "Regexp matching a file name, with an optional :LINE[:COL].
+The name, LINE and COL are groups 1, 2 and 3.
+A file name is as in `ghostel-file-detection-path-regex', but also ends
+before Japanese punctuation.")
 
 (defun claude-reader--open-from (button function &rest args)
   "Call FUNCTION with ARGS to open the file that BUTTON names."
-  ;; Not when the message is shown: a subagent's worktree may go later.
+  ;; Find the directory now, not when the message is inserted, because the
+  ;; worktree of a subagent can be removed in between.
+  ;; `claude-reader--agent-directory' then finds another directory.
   (let* ((id (or (get-char-property (button-start button) 'claude-reader-agent)
                  claude-reader--agent-id))
          (default-directory (if id
@@ -1089,12 +1164,12 @@ heading's fragment.  A relative NAME is relative to `default-directory'."
   (not (or (string-prefix-p "#" url)
            (and (string-match-p "\\`[a-z][a-z0-9+.-]*:" url)
                 (not (string-match-p "\\`file:" url))
-                ;; NAME:LINE has no scheme.
+                ;; In NAME:LINE, NAME is not the scheme of a URL.
                 (not (string-match-p "\\`[^:/]+:[0-9]+\\(?::[0-9]+\\)?\\'"
                                      url))))))
 
 (defun claude-reader--open-link (url)
-  "Open the file a Markdown link's destination URL names.
+  "Open the file that URL, the destination of a Markdown link, names.
 URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
   (let ((name (or (ghostel--file-uri-decode
                    (replace-regexp-in-string "\\`file://\\(localhost\\)?" "" url))
@@ -1113,8 +1188,7 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
     (claude-reader--open-file name line col heading)))
 
 (defun claude-reader--mark-links (text)
-  "Mark the existing files' names in TEXT with `claude-reader-link'."
-  ;; Before their table is wrapped, which may break them.
+  "Return TEXT with `claude-reader-link' on the names of existing files."
   (with-temp-buffer
     (insert text)
     (goto-char (point-min))
@@ -1124,18 +1198,21 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
             (link (mapcar #'match-string-no-properties '(1 2 3))))
         (unless (or (equal (buffer-substring (max (point-min) (- start 2)) start)
                            "](")
-                    ;; The rest of a URL, as in https://host/path.
+                    ;; Skip the rest of a URL, such as //host/path.
                     (eq (char-before start) ?:)
                     (not (string-match-p "[[:alnum:]]" (car link)))
                     (not (file-exists-p (expand-file-name (car link)))))
           (put-text-property start stop 'claude-reader-link link))
-        ;; The anchor before a name may be the end of the last match.
+        ;; Go back to the end of the name.  The character after the name can be
+        ;; the one that must come before the next name.
         (goto-char stop)))
     (buffer-string)))
 
 (defun claude-reader--make-links (beg end)
-  "Make the text marked with `claude-reader-link' from BEG to END into buttons."
-  ;; Overlays, as font-lock manages the `button' text property.
+  "Make the text marked with `claude-reader-link' from BEG to END into buttons.
+The value of `claude-reader-link' is (NAME LINE COL) for a file name in the
+text, or the destination of a Markdown link."
+  ;; Use overlays, because font-lock would remove the `button' text property.
   (let ((pos beg))
     (while (setq pos (text-property-not-all pos end 'claude-reader-link nil))
       (let ((next (next-single-property-change pos 'claude-reader-link nil end))
@@ -1161,11 +1238,12 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
                      'help-echo (if (consp link) (car link) link))
         (setq pos next)))))
 
-;; A Markdown link's own button calls `find-file' on its destination, and
-;; `markdown-ts--fontify-bare-uri' puts mailto: before a bare URL too.
+;; `markdown-ts--fontify-bare-uri' calls `markdown-ts--make-link-button' with
+;; mailto: before every bare URL, so remove mailto: before a scheme.
 (define-advice markdown-ts--make-link-button
     (:around (make beg end url) claude-reader)
-  "Open files with `claude-reader--open-link', and leave table links to the reader."
+  "Open files with `claude-reader--open-link', and ignore links in tables.
+`claude-reader--make-links' already makes the buttons in tables."
   (let ((dest (replace-regexp-in-string
                "\\`mailto:\\([a-z]+:\\)" "\\1"
                (markdown-ts--unbracket-destination url))))
@@ -1194,7 +1272,8 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
                                      "fenced_code_block_delimiter")))))
          (unless (cdr fences)
            (string-trim (treesit-node-text (car fences) t)))))
-      ;; The HTML blocks that a blank line does not end.
+      ;; Only these HTML blocks need a closing text.  A blank line ends the
+      ;; others.
       ("html_block"
        (let ((end (cond ((string-match "\\`<\\(pre\\|script\\|style\\|textarea\\)\\(?:[ \t\n>]\\|\\'\\)"
                                        text)
@@ -1208,34 +1287,39 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
 
 (defconst claude-reader--table-query
   (treesit-query-compile 'markdown '((pipe_table) @table))
-  "Query for the tables of a message, compiled once as that takes long.")
+  "Query for the tables of a message, compiled once because compiling is slow.")
 
 (defun claude-reader--markdown-block (text &optional width)
-  "Return the Markdown TEXT, a part of its own, ready to insert.
-Align the columns of its tables, and fit them in WIDTH if non-nil.  Close
-a code or HTML block left open, as in a pasted output or a cut reply: the
-parts share one document, so it would run on through every later part."
-  ;; Creating a parser takes most of the time, and few messages need one.
+  "Return TEXT, the Markdown of a whole part, ready to insert.
+Align the columns of its tables, and fit the tables in WIDTH if non-nil.
+Also close a code or HTML block that TEXT leaves open, as a pasted output
+or a reply cut short can.  All parts are in one document, so an open block
+would include every later part."
+  ;; Return TEXT at once if it has no table and no such block.  Creating a
+  ;; parser is slow, and few messages need one.
   (if (not (string-match-p "^[ \t]*[|<]\\|```\\|~~~" text))
       text
     (let ((reader (current-buffer)))
-      ;; Kept, with its parser: creating one looks the grammar up on disk.
+      ;; Keep this buffer and its parser for the next call.  To create
+      ;; a parser, Emacs looks for the grammar on the disk.
       (with-current-buffer (get-buffer-create " *claude-reader-markdown*" t)
         (erase-buffer)
         (insert text "\n")
-        ;; Read the nodes before the edits, which outdate them.
+        ;; Read the nodes before editing the buffer, which makes them outdated.
         (let* ((last (treesit-parser-root-node (treesit-parser-create 'markdown)))
                (tables (mapcar #'treesit-node-start
                                (treesit-query-capture last claude-reader--table-query
                                                       nil nil t))))
-          ;; A block left open runs to the end, so it is the last one; one in
-          ;; a list or quote ends with it.
+          ;; Look only at the last block, because an open block continues to the
+          ;; end of the text.  In a list or a quote, an open block ends with the
+          ;; list or quote, and needs no closing.
           (while (member (treesit-node-type last) '("document" "section"))
             (setq last (treesit-node-child last -1 t)))
           (when-let* ((end (and last (claude-reader--block-end last))))
             (goto-char (point-max))
             (insert end "\n"))
-          ;; From the last, so the positions of the others stay valid.
+          ;; Start from the last table, so that the positions of the other
+          ;; tables stay valid.
           (dolist (start (nreverse tables))
             (goto-char start)
             (beginning-of-line)
@@ -1246,26 +1330,29 @@ parts share one document, so it would run on through every later part."
                 (when (cdr lines)
                   (delete-region beg (point))
                   (insert (with-current-buffer reader
-                            ;; There, to measure in the reader's fonts.
+                            ;; Measure the text with the fonts of the reader.
                             (claude-reader--format-table lines width))
                           "\n"))))))
         (buffer-substring (point-min) (1- (point-max)))))))
 
 (defun claude-reader--insert-markdown (text)
-  "Insert the Markdown TEXT, a part of its own, and a newline.
-Align its tables, and make the names of files in it into buttons."
+  "Insert TEXT, the Markdown of a whole part, and a newline.
+Align the tables.  Make buttons from links in tables and from names of existing files."
   (let ((beg (point)))
+    ;; Mark the file names before the tables are wrapped, because wrapping can
+    ;; break a file name into two lines.
     (insert (claude-reader--markdown-block (claude-reader--mark-links text)
                                            claude-reader--width)
             "\n")
     (claude-reader--make-links beg (point))))
 
 (defun claude-reader--wrap-tables (window)
-  "Fit the tables of the reader in WINDOW in the width of its text.
-Do nothing if the width is the same as before.  When several windows show
-the reader, the narrowest counts."
+  "Fit the tables of the reader in WINDOW to the width of the window's text.
+If several windows show the reader, use the width of the narrowest.  Do
+nothing if the width has not changed."
   (with-current-buffer (window-buffer window)
-    ;; A line as wide as the window wraps on a text terminal.
+    ;; Leave one column free, because a line as wide as the window wraps on a
+    ;; text terminal.
     (let* ((windows (get-buffer-window-list nil nil t))
            (width (1- (apply #'min (mapcar #'window-body-width windows))))
            (folds nil)
@@ -1285,21 +1372,23 @@ the reader, the narrowest counts."
                                    (get-text-property mark 'claude-reader-table-row))
                                  inside))
                    (table (claude-reader--format-table (prop-match-value match) width)))
-              ;; Not at BEG: its character is kept below, with an old layout.
+              ;; Read the layout at the second character.  The first character
+              ;; is not replaced below, so its layout can be an old one.
               (unless (equal (get-text-property 1 'claude-reader-layout table)
                              (get-text-property (1+ beg) 'claude-reader-layout))
                 (when-let* ((fold (get-char-property beg 'claude-reader-fold))
                             ((<= beg (overlay-start fold))))
                   (push fold folds))
-                ;; Keep the first character, a pipe, with the uuid of its
-                ;; part, and insert first, so that markers at END stay there.
+                ;; Keep the first character, a pipe, which has the uuid of the
+                ;; part.  Insert the new table before deleting the old one, so
+                ;; that markers at END stay after the table.
                 (goto-char (1+ beg))
                 (insert (substring table 1))
                 (put-text-property beg (point) 'claude-reader-uuid
                                    (get-text-property beg 'claude-reader-uuid))
                 (delete-char (- end beg 1))
-                ;; The marks are at the end of the table now: move them back
-                ;; to the start of their rows.
+                ;; The marks inside the old table are now at the end of the new
+                ;; table.  Move each mark to the start of the same row.
                 (seq-mapn (lambda (mark row)
                             (set-marker mark (text-property-any
                                               beg (point) 'claude-reader-table-row row)))
@@ -1311,7 +1400,7 @@ the reader, the narrowest counts."
                         (set-window-start w start t))
                       (set-window-point w point))
                     windows starts points))
-        ;; A fold that starts in a table lost its place.
+        ;; Set the start of each fold that started in a replaced table.
         (mapc #'claude-reader--fit-fold (delete-dups folds))))))
 
 (defun claude-reader--rewrap-tables ()
@@ -1382,9 +1471,10 @@ An ellipsis stands for the text of a closed fold."
 
 ;;; Folding
 
-;; Folding changes no text, only an overlay's `invisible' property, so all
-;; positions stay.  Tool calls are not folded: their input and output, which
-;; are often long and seldom read, are only inserted when they are opened.
+;; Folding only sets the `invisible' property of an overlay.  The text does not
+;; change, so all positions stay valid.  Tool calls are not folded.  The input
+;; and output of a tool call, which are often long and seldom read, are
+;; inserted when the user opens the call, and deleted when the user closes it.
 
 (defvar-keymap claude-reader-fold-button-map
   :parent button-map
@@ -1392,9 +1482,11 @@ An ellipsis stands for the text of a closed fold."
   "<backtab>" #'claude-reader-toggle-turns)
 
 (defun claude-reader--fold-start (beg end)
-  "Return where to fold the text from BEG to END, and how many lines that hides.
-A table row counts as one line however it is wrapped: the width is not
-known yet when the first prompts are inserted."
+  "Return (START . HIDDEN) to fold the text from BEG to END.
+START is where the hidden text starts, and HIDDEN is its number of lines.
+A long line counts as one line for every `claude-reader--prompt-columns'.
+A table row counts as one line even if the row is wrapped, because the
+width of the window is not known when the first prompts are inserted."
   (save-excursion
     (goto-char beg)
     (let ((max (max 1 (or claude-reader-prompt-max-lines most-positive-fixnum)))
@@ -1411,7 +1503,8 @@ known yet when the first prompts are inserted."
             (save-excursion
               (if table
                   (forward-line (- max lines))
-                ;; Not `move-to-column', which passes over hidden text.
+                ;; Do not use `move-to-column', which does not count hidden
+                ;; text.
                 (forward-char (length (truncate-string-to-width
                                        line (* (- max lines)
                                                claude-reader--prompt-columns)))))
@@ -1441,14 +1534,16 @@ known yet when the first prompts are inserted."
     (when (eq folded (overlay-get fold 'claude-reader-open))
       (push id claude-reader--toggled))
     (unless folded
-      ;; `visual-wrap-prefix-mode' finds no indent for a list in hidden text.
+      ;; Fontify the text again, now that the text is visible.  In hidden text,
+      ;; `visual-wrap-prefix-mode' cannot find the indent of a list.
       (jit-lock-refontify (overlay-start fold) (overlay-end fold)))))
 
 (defun claude-reader--make-fold (start end button label id &optional open)
   "Return a new fold from START to END, folded at first unless OPEN.
-Its BUTTON shows LABEL, if non-nil, while it is folded.  ID, such as
-the uuid of its transcript entry, is what `claude-reader--toggled' keeps.
-An OPEN fold takes in text inserted at its end."
+If LABEL is non-nil, BUTTON shows LABEL while the text is folded.  ID, such
+as the uuid of the transcript entry, identifies the fold.  If ID is in
+`claude-reader--toggled', the fold starts in the opposite state.  Text
+inserted at the end of an OPEN fold becomes part of the fold."
   (let ((fold (make-overlay start end nil nil open)))
     (overlay-put fold 'claude-reader-button button)
     (overlay-put fold 'claude-reader-label label)
@@ -1462,7 +1557,9 @@ An OPEN fold takes in text inserted at its end."
     fold))
 
 (defun claude-reader--set-fold-part (fold beg &optional end)
-  "Make TAB toggle the overlay FOLD from BEG to END, or to point."
+  "Make TAB between BEG and END toggle the overlay FOLD.
+If END is nil, use point.
+When FOLD is closed, windows that started in its text start at BEG."
   (let ((part (make-overlay beg (or end (point)))))
     (overlay-put part 'claude-reader-fold fold)
     (overlay-put fold 'claude-reader-part part)))
@@ -1472,28 +1569,32 @@ An OPEN fold takes in text inserted at its end."
   (nth 3 prompt))
 
 (defun claude-reader--insert-fold-button (&optional text)
-  "Insert a button that opens or closes the message or tool call it is in.
-It is TEXT in the look of the text around it, or \"Show less\"."
+  "Insert a button that opens or closes the message or tool call around it.
+The button shows TEXT in the face of the surrounding text, or \"Show less\"
+if TEXT is nil."
   (claude-reader--insert-button
    (or text "↑ Show less")
    (lambda (button)
      (claude-reader--toggle-at (overlay-start button)))
    "Open or close this"
-   ;; TAB from a link would get stuck here.
+   ;; Skip this button when TAB moves from a link to the next.  On this button,
+   ;; TAB opens or closes the fold, so the next TAB would not move on.
    'skip t
    'keymap claude-reader-fold-button-map
    'face (unless text 'claude-reader-fold)))
 
 (defun claude-reader--insert-fold-button-below ()
-  ;; Do not show the empty line that keeps the button out of the last block.
+  ;; Hide the empty line before the button.  The empty line is needed to keep
+  ;; the button out of the last Markdown block.
   (put-text-property (1- (point)) (point) 'claude-reader-invisible t)
   (insert "\n")
   (claude-reader--insert-fold-button))
 
 (defun claude-reader--insert-fold (text uuid)
-  "Fold the prompt UUID from TEXT to point; return nil if it is short."
+  "Fold the prompt UUID, whose text is from TEXT to point, and return the fold.
+Return nil if the prompt is too short to fold."
   (pcase-let ((`(,start . ,hidden) (claude-reader--fold-start text (point))))
-    ;; The button would take the place of a single line.
+    ;; Do not hide a single line, because the button also takes a line.
     (when (> hidden 1)
       (let ((end (point))
             (button (claude-reader--insert-fold-button-below)))
@@ -1505,21 +1606,23 @@ It is TEXT in the look of the text around it, or \"Show less\"."
 
 (defun claude-reader--closed-fold (pos)
   "Return the fold that hides POS, or nil."
-  ;; Not `invisible-p': many links start with hidden markup.
+  ;; Do not use `invisible-p', which is also non-nil at the hidden markup that
+  ;; many links start with.
   (seq-find (lambda (ov)
               (and (overlay-get ov 'claude-reader-button)
                    (overlay-get ov 'invisible)))
             (overlays-at pos)))
 
 (defun claude-reader--start-windows-at (pos start end)
-  "Show POS at the top of the windows that start in the text from START to END.
-That text is being closed.  A window whose point is at the end of the
-buffer shows the end instead."
+  "Show POS at the top of the windows that start between START and END.
+The text between START and END is being closed.  If the window's point is at the end
+of the buffer, show the end at the bottom instead."
   (dolist (win (get-buffer-window-list nil nil t))
     (when (<= start (window-start win) end)
       (if (/= (window-point win) (point-max))
           (set-window-start win pos)
-        ;; Show the end, as this window follows new messages.
+        ;; A window with point at the end follows new messages, so show the
+        ;; end.
         (with-selected-window win
           (recenter -1))))))
 
@@ -1532,7 +1635,8 @@ buffer shows the end instead."
   (dolist (fold folds)
     (let ((start (overlay-start fold))
           (end (overlay-end fold)))
-      ;; Leave a point at the end there, to follow new messages.
+      ;; Do not move point from the end of the buffer, where the reader follows
+      ;; new messages.
       (when (and (<= start (point) end) (not (eobp)))
         (goto-char (overlay-start (overlay-get fold 'claude-reader-button))))
       (claude-reader--start-windows-at
@@ -1542,7 +1646,8 @@ buffer shows the end instead."
   (if (not (overlay-get fold 'invisible))
       (claude-reader--close-folds (list fold))
     (claude-reader--set-fold fold nil)
-    ;; Redisplay would scroll down to a point below the text.
+    ;; Move point to the start of the opened text.  If point stayed below the
+    ;; text, redisplay would scroll down to point.
     (when (<= (overlay-start fold) (point))
       (goto-char (overlay-start fold)))))
 
@@ -1558,18 +1663,19 @@ buffer shows the end instead."
 
 (defun claude-reader-toggle-fold ()
   "Open or close the innermost thing that point is in.
-That is a tool call, a subagent's report, a long prompt's text or, on the
-line with a prompt's time and everywhere else, the turn."
+It can be a tool call, a subagent's report or the text of a long prompt.
+Everywhere else, and on the line with the time of a prompt, open or close
+the turn."
   (interactive)
   (let ((at-end (eobp)))
     (claude-reader--toggle-at (point))
-    ;; Go on following new messages.
+    ;; Keep point at the end, to follow new messages.
     (when at-end
       (goto-char (point-max))
       (recenter -1))))
 
 (defun claude-reader-toggle-turns ()
-  "Close all turns, which leaves the prompts, or open all if none is open."
+  "Close all turns, to show only the prompts, or open all if none is open."
   (interactive)
   (let* ((turns (mapcar #'claude-reader--prompt-turn claude-reader--prompts))
          (open (seq-remove (lambda (turn) (overlay-get turn 'invisible)) turns)))
@@ -1577,13 +1683,14 @@ line with a prompt's time and everywhere else, the turn."
         (claude-reader--close-folds open)
       (dolist (turn turns)
         (claude-reader--set-fold turn nil))
-      ;; Read on from the prompt at point.
+      ;; Show the prompt at point at the top, to read the turn from there.
       (recenter (if (eobp) -1 0)))))
 
 ;;; Images
 
 (defun claude-reader--insert-images (images labels)
-  "Insert IMAGES, base64 data, each on its own line shown in place of LABELS."
+  "Insert IMAGES, a list of base64 data, each on its own line.
+The text of each image is its label in LABELS, or \"Image\"."
   (seq-do-indexed
    (lambda (data i)
      (let ((label (or (nth i labels) "Image"))
@@ -1595,7 +1702,7 @@ line with a prompt's time and everywhere else, the turn."
            (claude-reader--insert-button
             label #'claude-reader--toggle-image
             "Fit this image to the window, or restore its size"
-            ;; TAB from a link would get stuck here.
+            ;; Skip this button, as in `claude-reader--insert-fold-button'.
             'skip t
             'display image
             'face 'claude-reader-image
@@ -1607,59 +1714,64 @@ line with a prompt's time and everywhere else, the turn."
 
 (defun claude-reader--toggle-image (button)
   "Fit BUTTON's image to the window, or restore its size.
-Its top edge stays where it is, or goes to the window's top if it is above."
+If the top edge of the image is in the window, keep the edge in place.
+Otherwise, show the edge at the top of the window."
   (let* ((start (overlay-start button))
          (at-top (eql (cdr (posn-x-y (posn-at-point start))) 0))
          (image (overlay-get button 'display))
          (fitted (image-property image :width)))
-    ;; With :width, the image can also grow; it has precedence over :max-width.
-    ;; Leave room for the box.
+    ;; Set :width, not :max-width, so that a small image also grows.  Emacs
+    ;; ignores :max-width if :width is set.  Subtract 2 pixels for the box.
     (setf (image-property image :width)
           (unless fitted (- (window-body-width nil t) 2))
           (image-property image :max-height)
           (if fitted
               claude-reader-image-max-height
             (- (window-body-height nil t) 2)))
-    ;; Redisplay would scroll to a point that the image pushed out.
+    ;; Move point to the image.  The resized image can push point out of the
+    ;; window, and redisplay would then scroll to point.
     (goto-char start)
     (if at-top
         (progn (set-window-start nil start)
                (set-window-vscroll nil 0 t))
-      ;; It would also scroll to an image whose bottom is out of the window,
-      ;; except in a window scrolled by pixels.
+      ;; Scroll the window by at least a pixel.  Otherwise, redisplay would
+      ;; scroll to show the bottom of an image that does not fit.
       (set-window-vscroll nil (max 1 (window-vscroll nil t)) t))))
 
 ;;; Inserting parts
 
 (defun claude-reader--delete-text (start end)
-  "Delete the text from START to END, and the overlays that start in it."
-  ;; Not `remove-overlays', which would split a turn's fold.
+  "Delete the text from START to END, and the overlays that start in the text."
+  ;; Do not use `remove-overlays', which would split the fold of a turn.
   (dolist (ov (overlays-in start end))
     (when (<= start (overlay-start ov))
       (delete-overlay ov)))
   (delete-region start end))
 
 (defun claude-reader--truncate (start)
-  "Delete the text from START to the end of the buffer, and its overlays."
+  "Delete the text from START to the end of the buffer, and the overlays there."
   (claude-reader--delete-text start (point-max)))
 
 (defun claude-reader--insert-prompt (text images time uuid)
-  "Insert the user's prompt TEXT, and IMAGES in place of its [Image #N] labels.
-Labels left in TEXT would be Markdown links without a target.  TIME, the
-ISO 8601 time it was sent, is shown dimmed above the prompt, as a
-paragraph of its own: a first line of `---' would make it a heading.
-UUID is the transcript entry's.  Record the prompt in
+  "Insert the user's prompt TEXT, and IMAGES below it.
+The [Image #N] labels are left out of TEXT.
+TIME is when the prompt was sent, in ISO 8601, and is shown dimmed above
+the prompt.  UUID is that of the transcript entry.  Record the prompt in
 `claude-reader--prompts'."
   (let* ((labels nil)
          (beg (point))
          (time (and time (date-to-time time)))
-         ;; The mark Claude Code's TUI puts before the user's messages.
+         ;; Claude Code's TUI also puts this mark before the user's messages.
          (heading (concat "❯" (and time (format-time-string " %F %H:%M" time))))
          (button (claude-reader--insert-fold-button heading)))
-    ;; Hide this newline, not the next: in Emacs 31, C-p and scrolling up
-    ;; stop at a rule that follows a hidden newline.
+    ;; Put an empty line after the time.  Otherwise, a prompt that starts with
+    ;; `---' would make the time a heading.  Hide the first newline, not the
+    ;; second.  In Emacs 31, C-p and scrolling up stop at a Markdown rule that
+    ;; follows a hidden newline.
     (insert (propertize "\n" 'claude-reader-invisible t) "\n")
     (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
+    ;; Remove the labels from the text, where they would be Markdown links
+    ;; without a target.
     (setq text (string-trim
                 (replace-regexp-in-string
                  "\\[\\(Image #[0-9]+\\)\\]"
@@ -1677,17 +1789,18 @@ UUID is the transcript entry's.  Record the prompt in
       (claude-reader--insert-images images labels)
       (overlay-put (make-overlay text-start (point)) 'face 'claude-reader-prompt)
       (put-text-property text-start (point) 'claude-reader-uuid uuid)
-      ;; TAB works on the images too.
+      ;; Make TAB on the images toggle the fold of a long prompt too.
       (when fold
         (claude-reader--set-fold-part fold beg))
-      ;; Start the fold at the prompt's last newline, so that it is never
-      ;; empty.  `claude-reader--truncate' would delete an empty one along with
-      ;; the text after it.
+      ;; Start the fold of the turn at the last newline of the prompt, so that
+      ;; the fold is never empty.  `claude-reader--truncate' would delete an
+      ;; empty fold together with the text after the prompt.
       (let ((turn (claude-reader--make-fold (1- (point)) (point) button
                                             (concat heading " …")
                                             (cons 'turn uuid) t)))
         ;; Make TAB on the line with the time toggle the turn, not the long
-        ;; prompt.  This overlay is inside the prompt's, and the inner one wins.
+        ;; prompt.  The overlay for the turn is inside the one for the long
+        ;; prompt, and the inner overlay has precedence.
         (claude-reader--set-fold-part turn beg text-start)
         (push (list (copy-marker beg)
                     (truncate-string-to-width
@@ -1702,15 +1815,16 @@ UUID is the transcript entry's.  Record the prompt in
 (defun claude-reader--end-plain-line (beg)
   (put-text-property beg (point) 'claude-reader-plain t)
   (insert "\n")
-  ;; The tool call on the line above opens at BEG, outside the overlay.
+  ;; With front-advance, the overlay does not cover text inserted at BEG.  A
+  ;; tool call on the line above inserts its input and output there.
   (overlay-put (make-overlay beg (point) nil t) 'face 'claude-reader-tool))
 
 (defun claude-reader--mark-opened (beg end)
-  "Set the text from BEG to END apart from Claude's own."
+  "Set the opened text from BEG to END apart from Claude's own text."
   (let ((ov (make-overlay beg end)))
     (overlay-put ov 'claude-reader-opened t)
     (overlay-put ov 'face 'claude-reader-opened)
-    ;; Above the code blocks, and below the region.
+    ;; Show the background above that of code blocks, and below the region.
     (overlay-put ov 'priority -1)))
 
 (defun claude-reader--tool-summary (block)
@@ -1730,7 +1844,7 @@ UUID is the transcript entry's.  Record the prompt in
   "Insert the line of the tool_use BLOCK, a button that opens the call."
   (let* ((beg (point))
          (summary (claude-reader--tool-summary block))
-         ;; A URL is a link of its own.
+         ;; End the button before a URL, which becomes a link.
          (url (string-match-p "https?://" summary)))
     (insert "- ")
     (claude-reader--insert-fold-button (substring summary 0 url))
@@ -1763,11 +1877,12 @@ UUID is the transcript entry's.  Record the prompt in
             (car (claude-reader--read-entries claude-reader--transcript 0 nil))))
 
 (defun claude-reader--insert-call (block)
-  "Insert the input of the tool_use BLOCK, and its output if there is one yet."
-  ;; Read the result first: an error must not leave the input behind.
+  "Insert the input of the tool_use BLOCK, and the output if it exists already."
+  ;; Read the result before inserting the input.  If reading signals an error,
+  ;; nothing is then inserted.
   (let* ((result (claude-reader--tool-result (alist-get 'id block)))
          (content (alist-get 'content result))
-         ;; Without false, null and empty values, which are all parsed as nil.
+         ;; Leave out false, null and empty values, which are all parsed as nil.
          (input (seq-filter #'cdr (alist-get 'input block))))
     (when input
       (claude-reader--insert-verbatim
@@ -1789,7 +1904,7 @@ UUID is the transcript entry's.  Record the prompt in
 
 (defun claude-reader--toggle-call (call)
   "Insert the input and output below the line of the overlay CALL, or delete them.
-CALL covers them while they are shown."
+While the input and output are shown, CALL also covers them."
   (let* ((inhibit-read-only t)
          (beg (overlay-start call))
          (end (overlay-end call))
@@ -1813,14 +1928,15 @@ CALL covers them while they are shown."
         (push id claude-reader--toggled)))))
 
 (defun claude-reader--finished (id type)
-  "Return the line that says the subagent ID, of TYPE, finished."
+  "Return the line that says that the subagent ID, of TYPE, finished."
   (format "Agent \"%s\" finished"
           (or (claude-reader--agent-info id 'description) type)))
 
 (defun claude-reader--insert-report (part line report uuid)
   "Insert the rest of the event line that starts at PART, and REPORT below it.
-LINE is its text, a button that opens the report.  UUID is the transcript
-entry's."
+LINE is the text of the event.  REPORT is (AGENT-ID . REPLY).  If REPLY
+is not empty, the text is a button that opens REPLY.  UUID is that of the
+transcript entry."
   (pcase-let* ((`(,id . ,reply) report)
                (button (unless (string-empty-p reply)
                          (claude-reader--insert-fold-button line))))
@@ -1832,9 +1948,11 @@ entry's."
                                   "Show all messages of this subagent")
     (claude-reader--end-plain-line part)
     (when button
-      ;; The fold hides the line's newline too.
+      ;; Start the fold at the newline of the event line, to hide the newline
+      ;; too.
       (let ((start (1- (point))))
-        ;; An empty line, not shown, ends the line's paragraph.
+        ;; End the paragraph of the event line with an empty line, and hide
+        ;; the empty line.
         (insert (propertize "\n" 'claude-reader-invisible t))
         (let ((text (point))
               (default-directory (claude-reader--agent-directory id)))
@@ -1854,7 +1972,8 @@ entry's."
     (format-seconds (if (< s 3600) "%mm %z%ss" "%hh %mm") s)))
 
 (defun claude-reader--insert-end (kind time)
-  "Insert the line that ends, at TIME, a turn of KIND, done or interrupted."
+  "Insert the line for a turn that ended at TIME.
+KIND is `done' or `interrupted'."
   (let* ((beg (point))
          (end (if time (date-to-time time) (current-time)))
          (duration (and claude-reader--working claude-reader--work-start
@@ -1881,16 +2000,18 @@ entry's."
     (setq claude-reader--working nil)))
 
 (defun claude-reader--start-work (kind role time)
-  "Start work at TIME, or go on with the last, if a part starts a turn.
-KIND and ROLE are the part's.  Going on removes the line of the last end."
+  "If a part of KIND and ROLE starts a turn, start work at TIME.
+If the turn continues the last work, remove the line at the end of the last
+turn instead."
   (cond
    ((not (memq kind '(prompt event))))
    ((memq role '(command result)))
-   ;; What comes while Claude works joins that work.
+   ;; An event or a queued prompt that comes while Claude works belongs to the
+   ;; same work.
    ((and claude-reader--working (or (eq kind 'event) (eq role 'queued))))
-   ;; A turn that an event starts, as a subagent's report, goes on with the
-   ;; work: the last turn's end was only a pause.  Remove its line, with the
-   ;; newline before it, and time the work from its prompt still.
+   ;; A turn that starts with an event, such as a subagent's report, continues
+   ;; the last work.  Keep the start time of the work, so that the duration is
+   ;; counted from the prompt.
    ((and (eq kind 'event) (eq claude-reader--last-kind 'done))
     (goto-char (point-max))
     (claude-reader--truncate
@@ -1907,13 +2028,16 @@ KIND and ROLE are the part's.  Going on removes the line of the last end."
 (cl-defun claude-reader--insert-part (uuid kind &key text images time role report
                                          block name)
   "Insert a part of KIND, of the transcript entry UUID, at the end of the buffer.
-The rest is as `claude-reader--entry-parts' says."
+The other arguments are described in `claude-reader--entry-parts'."
   (claude-reader--start-work kind role time)
   (goto-char (point-max))
-  ;; Consecutive tool lines form one list; any other part is its own block.
+  ;; Insert an empty line before the part, to end any Markdown block of the last
+  ;; part, even an HTML block such as <div>.  Consecutive tool calls have no
+  ;; empty line between them, to form one list.
   (cond ((bobp))
         ((eq kind 'prompt)
-         ;; Only an empty line ends an HTML block such as <div>.
+         ;; Insert two empty lines.  The top edge of the second one is displayed
+         ;; as the rule above the prompt.
          (let ((end (point)))
            (insert "\n\n")
            (when-let* ((turn (claude-reader--prompt-turn (car claude-reader--prompts))))
@@ -1940,8 +2064,8 @@ The rest is as `claude-reader--entry-parts' says."
 
 (defun claude-reader--insert-entries (entries)
   "Insert the parts of transcript ENTRIES.
-Skip an entry that signals an error, removing what it inserted: the
-next read starts after it."
+If an entry signals an error, remove what was inserted for the entry, and
+skip it.  The next read starts after the entry."
   (dolist (entry entries)
     (let ((end (point-max)))
       (condition-case err
@@ -1952,7 +2076,8 @@ next read starts after it."
             (pcase-let ((`(,read . ,total) (claude-reader--entry-context entry)))
               (when read
                 (setq claude-reader--context total)
-                ;; The first reply read little more than the system prompt.
+                ;; For the first work, count from what the first reply read,
+                ;; which is little more than the system prompt.
                 (when (zerop claude-reader--work-context)
                   (setq claude-reader--work-context read))))
             (dolist (part (claude-reader--entry-parts entry))
@@ -1965,23 +2090,26 @@ next read starts after it."
 ;;; Table of contents
 
 (defun claude-reader--header-line ()
-  "Return the header line: the prompt at the top of the window, of how many.
-While the prompt's start is above the window, also show the prompt, dimmed
-and marked with an arrow, so it does not pass for the prompt itself."
+  "Return the header line.
+It shows the number of the prompt at the top of the window, the number of
+prompts, and the rate limits.  If the start of the prompt is above the
+window, it also shows the prompt's text, with an arrow and dimmed, to look
+different from a prompt in the buffer."
   (let* ((top (window-start))
          (above (seq-drop-while (lambda (prompt) (> (car prompt) top))
                                 claude-reader--prompts))
          (count (format " %s/%d" (if above (length above) "-")
                         (length claude-reader--prompts)))
          (limits (or claude-reader--limits ""))
-         ;; The header line spans the margins too.
+         ;; Add the margins, which the header line also covers.
          (room (- (+ (window-width) (or (car (window-margins)) 0)
                      (or (cdr (window-margins)) 0))
                   (string-width count) (string-width limits) 2))
          (dim (lambda (text)
-                ;; %-escaped: the header line reads % as a mode line construct.
+                ;; Double each %, because a single % starts a mode line
+                ;; construct in the header line.
                 (let ((text (replace-regexp-in-string
-                             ;; Each % keeps its face on both.
+                             ;; Copy the face of % to the added one.
                              "%" (lambda (sign) (concat sign sign)) text t t)))
                   (add-face-text-property 0 (length text) 'shadow t text)
                   text))))
@@ -1993,7 +2121,8 @@ and marked with an arrow, so it does not pass for the prompt itself."
                      nil nil "…")))
      (unless (string-empty-p limits)
        (concat (propertize " " 'display
-                           ;; A column is left after them, as before the count.
+                           ;; Leave a column free after the limits, like the one
+                           ;; before the count.
                            `(space :align-to
                                    (- (+ right right-fringe right-margin)
                                       ,(1+ (string-width limits)))))
@@ -2011,8 +2140,8 @@ and marked with an arrow, so it does not pass for the prompt itself."
 
 (defun claude-reader-next-prompt (&optional n)
   "Move to the start of the Nth next prompt; with negative N, a previous one.
-Past the last prompt, move to the end, where the window follows new
-messages again."
+If there is no Nth next prompt, move to the end of the buffer, where the window
+follows new messages."
   (interactive "p")
   (setq n (or n 1))
   (let* ((starts (mapcar #'car claude-reader--prompts))
@@ -2036,8 +2165,8 @@ messages again."
 ;;; Model and usage
 
 (defun claude-reader--bar (percent face)
-  "Return a space that shows as a bar filled to PERCENT, in FACE's color.
-FACE nil means `shadow'."
+  "Return a space displayed as a bar that is filled to PERCENT.
+The bar has the color of FACE, or of `shadow' if FACE is nil."
   (let* ((width (* 5 (frame-char-width)))
          (height (round (frame-char-height) 1.6))
          (color (or (face-foreground (or face 'shadow) nil t) "gray"))
@@ -2050,13 +2179,14 @@ FACE nil means `shadow'."
 
 (defun claude-reader--usage-face (percent)
   "Return the face for a usage of PERCENT, or nil for a low one.
-The levels are those of `ramp' in the status line command."
+The levels are the same as in `ramp' of statusline-command.sh."
   (cond ((>= percent 80) 'claude-reader-usage-very-high)
         ((>= percent 50) 'claude-reader-usage-high)))
 
 (defun claude-reader--format-mode-line (model context)
-  "Return the mode line's text of MODEL and the CONTEXT usage in percent.
-Either can be nil.  The usage has a bar where Emacs can show SVG images."
+  "Return the text of the mode line for MODEL and CONTEXT.
+CONTEXT is the context usage in percent.  Either can be nil.
+The usage has a bar where Emacs can show SVG images."
   (concat
    (when model (concat "  " model))
    (when context
@@ -2068,8 +2198,9 @@ Either can be nil.  The usage has a bar where Emacs can show SVG images."
 
 (defun claude-reader--weekly-budget (resets-at now)
   "Return the percentage of the 7d limit to use up to the end of today.
-RESETS-AT and NOW are in seconds.  This is `weekly_budget' in the status line
-command: 20% for each weekday, and a weekend day has Monday's budget."
+RESETS-AT and NOW are in seconds.  Each weekday adds 20%, and a weekend day
+has the budget of Monday.  A day starts at the time of the reset.
+`weekly_budget' in statusline-command.sh does the same calculation."
   (let ((weekday (decoded-time-weekday (decode-time resets-at)))
         (today (+ 7 (floor (- now resets-at) 86400))))
     (cl-loop for day below 7
@@ -2079,9 +2210,10 @@ command: 20% for each weekday, and a weekend day has Monday's budget."
 
 (defun claude-reader--format-limit (limit format-left &optional budget)
   "Return the header line's text of a rate LIMIT, or nil.
-LIMIT is an alist of the percentage used and resets_at, either of which can
-be nil.  FORMAT-LEFT formats the seconds until the reset.  BUDGET is today's.
-A limit that was reset since it was saved is left out, as out of date."
+LIMIT is an alist with used, a percentage, and resets_at, which can be nil.
+FORMAT-LEFT formats the seconds until the reset.  BUDGET is the percentage
+to use up to the end of today, or nil.  Return nil if the percentage is
+unknown, or out of date because LIMIT was reset after it was saved."
   (let-alist limit
     (let ((left (and .resets_at (- .resets_at (floor (float-time))))))
       (when (and .used (> (or left 1) 0))
@@ -2089,7 +2221,7 @@ A limit that was reset since it was saved is left out, as out of date."
          (concat (format "%d%%" .used)
                  (when budget (format "/%d%%" budget))
                  (when left (format " (%s)" (funcall format-left left))))
-         ;; With a budget, how much of today's 20% is used.
+         ;; With BUDGET, choose the face by how much of today's 20% is used.
          'face (claude-reader--usage-face
                 (if budget (* 5 (+ .used (- budget) 20)) .used)))))))
 
@@ -2106,7 +2238,7 @@ A limit that was reset since it was saved is left out, as out of date."
    "  "))
 
 (defun claude-reader--update-status ()
-  "Take the model and the usage that the emacs-claude-reader mod saved."
+  "Show the model and the usage that the emacs-claude-reader mod saved."
   (when-let* ((id claude-reader--session-id))
     (let-alist (claude-reader--read-json
                 (expand-file-name (concat id ".json")
@@ -2123,10 +2255,11 @@ A limit that was reset since it was saved is left out, as out of date."
 
 ;;; Program status
 
-;; Claude Code reports its status to the terminal, as working or waiting
-;; for a permission, and ghostel keeps it in `ghostel-program-status' and
-;; shows it in the terminal's mode line.  A reader shows the same in its
-;; own, by the same function, spinner included.
+;; Claude Code reports its status to the terminal, such as working or waiting
+;; for a permission.  Ghostel keeps the status in `ghostel-program-status', and
+;; shows the status in the terminal's mode line.  A reader calls
+;; `ghostel-status-mode-line' too, to show the same status and spinner in the
+;; reader's mode line.
 
 (defun claude-reader--show-status ()
   "Show the program status of this reader's terminal in the mode line."
@@ -2142,7 +2275,8 @@ A limit that was reset since it was saved is left out, as out of date."
     (with-current-buffer reader
       (claude-reader--show-status))))
 
-;; Not before: the hook's default would be lost.
+;; Add the function only after ghostel-status has set the default value of the
+;; hook.  Otherwise the default value would be lost.
 (with-eval-after-load 'ghostel-status
   (add-hook 'ghostel-program-status-functions #'claude-reader--status-changed))
 
@@ -2152,12 +2286,12 @@ A limit that was reset since it was saved is left out, as out of date."
   (format "*Claude reader: %s*" title))
 
 (defun claude-reader--terminal-title (terminal)
-  "Return TITLE of TERMINAL's buffer name, \"*ghostel: TITLE*\"."
+  "Return TITLE from the buffer name of TERMINAL, \"*ghostel: TITLE*\"."
   (string-trim (buffer-name terminal)
                "\\*\\(?:ghostel: \\)?" "\\*\\(?:<[0-9]+>\\)?"))
 
 (defun claude-reader--update-title (entries)
-  "Name the reader by the title that transcript ENTRIES give, if it is new."
+  "Rename the reader if the transcript ENTRIES have a new title."
   (let ((title (seq-reduce #'claude-reader--newer-title entries
                            claude-reader--title)))
     (unless (equal title claude-reader--title)
@@ -2165,13 +2299,14 @@ A limit that was reset since it was saved is left out, as out of date."
       (rename-buffer (claude-reader--buffer-name (cdr title)) t))))
 
 (defun claude-reader--reset (transcript)
-  "Show TRANSCRIPT from its start."
+  "Empty the reader, and set it up to read TRANSCRIPT from the start."
   (let ((inhibit-read-only t))
     (claude-reader--truncate (point-min)))
-  ;; Parse the empty buffer: until then, each insertion visits every node of
-  ;; the old tree, all of them empty now.
+  ;; Parse the empty buffer, to replace the tree of the deleted text.  Otherwise
+  ;; each insertion would visit every node of that tree.
   (treesit-parser-root-node treesit-primary-parser)
-  ;; The inline parsers of the deleted text stay, and slow every later edit.
+  ;; Delete the inline parsers of the deleted text.  Emacs keeps such parsers,
+  ;; and they make every later edit slower.
   (dolist (parser (treesit-parser-list nil nil t))
     (unless (eq parser treesit-primary-parser)
       (treesit-parser-delete parser)))
@@ -2191,24 +2326,24 @@ A limit that was reset since it was saved is left out, as out of date."
           (claude-reader--agent-directory claude-reader--agent-id))))
 
 (defun claude-reader--scroll-to-end (window)
-  "If point is at the end but not visible in WINDOW, show it at the bottom.
-Redisplay can show it at the top instead, above an empty window, when
-tall images precede it."
+  "If point is at the end of the buffer, show the end at the bottom of WINDOW.
+Do nothing if point is already visible.  If tall images come before the
+end, redisplay alone can show the end at the top of an empty window."
   (with-selected-window window
     (when (and (eobp) (not (pos-visible-in-window-p)))
       (recenter -1))))
 
 (defun claude-reader--call-keeping-windows (function)
-  "Call FUNCTION, which changes the text, and keep the windows where they are.
-Those whose point is at the end show the new end."
+  "Call FUNCTION, which changes the text, and keep the positions of the windows.
+A window whose point is at the end of the buffer shows the new end."
   (let ((windows (mapcar (lambda (win)
                            (list win (window-start win) (window-point win)
                                  (= (window-point win) (point-max))))
                          (get-buffer-window-list nil nil t))))
     (funcall function)
     (pcase-dolist (`(,win ,start ,point ,following) windows)
-      ;; After a rewind, the text can end before the old point.  Then leave
-      ;; the start alone, and show the end.
+      ;; After a rewind, the text can end before the old point.  Then do not
+      ;; restore the start of the window, and show the end.
       (when (<= point (point-max))
         (set-window-start win start t))
       (set-window-point win (if following (point-max) (min point (point-max))))
@@ -2216,8 +2351,8 @@ Those whose point is at the end show the new end."
 
 (defun claude-reader--append-new (size)
   "Append the transcript lines written since the last read, up to byte SIZE.
-When they start a branch, show the transcript again from its start,
-without the branches left."
+If a new line starts a branch, show the whole transcript again, without the
+branches that the user discarded."
   (pcase-let ((`(,entries . ,offset)
                (claude-reader--read-entries claude-reader--transcript
                                             claude-reader--offset size)))
@@ -2248,11 +2383,11 @@ without the branches left."
 
 (defun claude-reader--current-transcript ()
   "Return the transcript to show, or nil for a session that has none yet.
-It is the one of the terminal's current session, or the one already shown
-when that session is unknown.  Look for it only when the session has
-changed.  Also record the session's id, and make its working directory
-`default-directory', which relative file names in its messages are
-relative to."
+The transcript is that of the terminal's current session.  If that session
+is unknown, return the transcript already shown.  Look for the file only
+when the session has changed.  Also record the id of the session, and set
+`default-directory' to the session's working directory, to which the file
+names in the messages are relative."
   (if-let* ((file (claude-reader--session-file claude-reader--terminal))
             (json (claude-reader--read-json file))
             (id (alist-get 'sessionId json)))
@@ -2264,17 +2399,18 @@ relative to."
         (if (and claude-reader--transcript
                  (equal id (file-name-base claude-reader--transcript)))
             claude-reader--transcript
-          ;; Claude Code creates it with the first message, after the session
-          ;; file.
+          ;; The transcript may not exist yet.  Claude Code creates the
+          ;; session file first, and the transcript with the first message.
           (claude-reader--find-transcript id)))
     claude-reader--transcript))
 
 (defun claude-reader--update (&optional again)
-  "Follow the terminal's session and append new transcript lines.
+  "Show the terminal's current session, and append new transcript lines.
 If AGAIN is non-nil, read the whole transcript again."
   (let ((transcript (claude-reader--current-transcript)))
     (unless (equal transcript claude-reader--transcript)
-      ;; At the first transcript, keep the name that `claude-reader-btw' gave.
+      ;; Do not rename a reader that had no transcript yet, to keep the name
+      ;; that `claude-reader-btw' gave to the reader.
       (when claude-reader--transcript
         (rename-buffer (claude-reader--buffer-name
                         (claude-reader--terminal-title claude-reader--terminal))
@@ -2284,7 +2420,8 @@ If AGAIN is non-nil, read the whole transcript again."
   (when-let* ((transcript claude-reader--transcript)
               (size (file-attribute-size (file-attributes transcript))))
     (let ((again (or again
-                     ;; A file shorter than what was read was rewritten.
+                     ;; If the file is shorter than the part already read, the
+                     ;; file was rewritten.
                      (< size claude-reader--offset))))
       (when (or again (> size claude-reader--offset))
         (claude-reader--call-keeping-windows
@@ -2294,7 +2431,8 @@ If AGAIN is non-nil, read the whole transcript again."
            (claude-reader--append-new size)))))))
 
 (defun claude-reader--tick ()
-  "Update the reader buffers that are shown, and stop when none is left."
+  "Update the readers shown in a window.
+Stop the timer if no reader exists."
   (let ((readers (claude-reader--buffers)))
     (if (null readers)
         (progn (cancel-timer claude-reader--timer)
@@ -2318,7 +2456,7 @@ If AGAIN is non-nil, read the whole transcript again."
             (claude-reader--buffers)))
 
 (defun claude-reader--past-reader (transcript)
-  "Return the reader of the file TRANSCRIPT that has no live terminal, or nil."
+  "Return a reader without a live terminal for the file TRANSCRIPT, or nil."
   (seq-find (lambda (buf)
               (with-current-buffer buf
                 (and (equal transcript claude-reader--transcript)
@@ -2331,10 +2469,11 @@ If AGAIN is non-nil, read the whole transcript again."
   terminal)
 
 (defun claude-reader--new-reader (title terminal)
-  "Return a new reader buffer, named by TITLE, of the ghostel buffer TERMINAL."
+  "Return a new reader for the ghostel buffer TERMINAL, named after TITLE."
   (with-current-buffer (generate-new-buffer (claude-reader--buffer-name title))
     (claude-reader-mode)
-    ;; After the mode: `kill-all-local-variables' would clear it.
+    ;; Attach the terminal after turning on the mode, which clears local
+    ;; variables.
     (claude-reader--attach terminal)
     (current-buffer)))
 
@@ -2353,8 +2492,10 @@ If AGAIN is non-nil, read the whole transcript again."
            (claude-reader--terminal-title terminal) terminal)))))
 
 (defun claude-reader--transcript-buffer (transcript directory)
-  "Return a new reader buffer, without a terminal, of the file TRANSCRIPT."
-  ;; Its title comes with the entries, if it has one.
+  "Return a new reader buffer, without a terminal, for the file TRANSCRIPT.
+The `default-directory' is DIRECTORY, or the home directory if DIRECTORY
+does not exist."
+  ;; The reader is renamed when its entries are read, if they have a title.
   (with-current-buffer (generate-new-buffer (claude-reader--buffer-name "(untitled)"))
     (claude-reader-mode)
     (setq default-directory (if (file-directory-p directory)
@@ -2370,7 +2511,8 @@ If AGAIN is non-nil, read the whole transcript again."
   ;; start of the conversation, which would take extra time.
   (goto-char (point-max))
   (recenter -1)
-  ;; Fit the tables in the window now: doing it later can move point.
+  ;; Call `redisplay' to fit the tables to the window now.  If the tables were
+  ;; fitted after this command, point could move.
   (redisplay)
   ;; Put the last line at the bottom of the window again.  `redisplay' has
   ;; fitted the tables to the window, which can change their heights and leave
@@ -2386,8 +2528,8 @@ If AGAIN is non-nil, read the whole transcript again."
   (let ((terminal (claude-reader--session-terminal (file-name-base transcript))))
     (claude-reader--show
      (cond (terminal (claude-reader--buffer-for terminal))
-           ;; Not a reader with a live terminal: it follows the terminal to
-           ;; its next session.
+           ;; Do not use a reader with a live terminal, because such a reader
+           ;; changes to the terminal's next session.
            ((claude-reader--past-reader transcript))
            (t (claude-reader--transcript-buffer transcript directory))))))
 
@@ -2395,7 +2537,9 @@ If AGAIN is non-nil, read the whole transcript again."
   (seq-every-p (lambda (word) (isearch-no-upper-case-p word nil)) words))
 
 (defun claude-reader-goto-message (uuid words)
-  "Move to the first of WORDS in the message UUID, or else to its start.
+  "Move to where any of WORDS first appears in the message UUID.
+If none does, move to the start of the message.  Open the fold that hides
+the place.
 Return nil if the reader does not show the message."
   (when-let* ((match (save-excursion
                        (goto-char (point-min))
@@ -2417,8 +2561,8 @@ Return nil if the reader does not show the message."
 ;;;###autoload
 (defun claude-reader-toggle ()
   "Show the Claude Code messages of this ghostel terminal in its window.
-\\<claude-reader-mode-map>\\[quit-window] in the reader gives the window back to the terminal.
-In a reader buffer, quit it."
+\\<claude-reader-mode-map>\\[quit-window] in the reader shows the terminal again.
+In a reader, quit the reader."
   (interactive)
   (if (derived-mode-p 'claude-reader-mode)
       (quit-window)
@@ -2432,7 +2576,9 @@ In a reader buffer, quit it."
   (claude-reader--update t))
 
 (defun claude-reader--find-terminal ()
-  "Return this reader's terminal, or else the one where its session runs, or nil."
+  "Return this reader's terminal, or nil.
+If the reader has no live terminal, look for a terminal that runs the same
+session, and attach that terminal to this reader if the terminal has none."
   (when claude-reader--agent-id
     (user-error "This is a subagent's conversation"))
   (if (buffer-live-p claude-reader--terminal)
@@ -2456,7 +2602,8 @@ In a reader buffer, quit it."
 
 (defun claude-reader--resume ()
   (let ((id (claude-reader--shown-session-id)))
-    ;; Two processes would both write to the transcript.
+    ;; Do not run the session twice, because both processes would write to the
+    ;; transcript.
     (when-let* ((pid (claude-reader--session-pid id)))
       (user-error "This session already runs elsewhere, in process %d" pid))
     (let ((terminal (ghostel t)))
@@ -2466,12 +2613,12 @@ In a reader buffer, quit it."
 
 (defun claude-reader-show-terminal ()
   "Show this reader's terminal in a window below the selected one, and select it.
-Resume the session in a new terminal if it runs in none.  The window has
-`claude-reader-terminal-height' rows, and \\[delete-window] there leaves the
-reader alone again."
+If the session runs in no terminal, resume the session in a new one.  The
+window has `claude-reader-terminal-height' rows, and \\[delete-window] in the
+window closes it again."
   (interactive)
   (let ((action `((display-buffer-reuse-window display-buffer-below-selected)
-                  ;; And the mode line.
+                  ;; Add a row for the mode line.
                   (window-height . ,(1+ claude-reader-terminal-height)))))
     (pop-to-buffer (or (claude-reader--find-terminal)
                        (claude-reader--attach
@@ -2484,20 +2631,21 @@ reader alone again."
 
 (defun claude-reader--btw-command (id name question)
   (mapconcat #'shell-quote-argument
-             ;; No option that changes the permissions or the tools: the fork's
-             ;; tool descriptions would differ from the session's, and it
-             ;; could not use the session's prompt cache.
+             ;; Add no option that changes the permissions or the tools.  Such
+             ;; an option would change the tool descriptions of the fork, and
+             ;; the fork could not use the prompt cache of the session.
              (list "claude" "--resume" id "--fork-session"
                    "--name" name
-                   ;; The space keeps "doctor" from running `claude doctor'.
+                   ;; Add a space, so that the question "doctor" does not run
+                   ;; `claude doctor'.
                    "--" (concat question " "))
              " "))
 
 (defun claude-reader-btw (question)
-  "Ask QUESTION about this session in a fork of it, in a reader on the right.
-The fork has the permissions of a new session, so it can change files,
-even while the session itself works.  Its terminal is under the reader,
-as with `claude-reader-toggle': \\<claude-reader-mode-map>\\[quit-window] shows it."
+  "Ask QUESTION in a fork of this session, shown in a reader on the right.
+The fork has the same permissions as any new session.  It can change files,
+even while this session is working.
+\\<claude-reader-mode-map>\\[quit-window] in the new reader shows the terminal of the fork."
   (interactive (list (read-string "btw: " nil nil nil t)) claude-reader-mode)
   (when claude-reader--agent-id
     (user-error "This is a subagent's conversation"))
@@ -2508,21 +2656,24 @@ as with `claude-reader-toggle': \\<claude-reader-mode-map>\\[quit-window] shows 
                                 60 nil nil "…")))
          (command (claude-reader--btw-command (claude-reader--shown-session-id)
                                               name question))
-         ;; It gets this reader's directory, the session's, and its reader
-         ;; gets it from there.
+         ;; The new buffer gets the `default-directory' of this reader, which is
+         ;; the directory of the session.  The new reader gets the
+         ;; same directory from the buffer.
          (terminal (generate-new-buffer "*ghostel btw*")))
-    ;; An interactive shell, for the PATH that Emacs may lack.  Typed in a
-    ;; terminal instead, a long question could be cut.  The terminal closes
-    ;; when the shell exits, so after an error, wait for RET.
-    ;; Shown first, for its size, and for `quit-window' in the reader to
-    ;; give the window back to it.
+    ;; Show the terminal before running the command, so that the terminal has
+    ;; the size of the window, and `quit-window' in the reader shows the
+    ;; terminal again.
     (pop-to-buffer terminal '(display-buffer-in-direction (direction . right)))
+    ;; Run the command in an interactive shell, because Emacs may not have the
+    ;; PATH of the shell.  Do not type the command into a terminal, because a long
+    ;; question could be cut.  After an error, wait for RET, because the
+    ;; terminal closes when the shell exits.
     (ghostel-exec terminal shell-file-name
                   (list "-ic" (concat command " || read -r _")))
     (claude-reader--show (claude-reader--new-reader name terminal))))
 
 (defun claude-reader--show-agent (id)
-  "Show the transcript of the subagent ID in a reader of its own."
+  "Show the transcript of the subagent ID in a separate reader."
   (let ((file (claude-reader--agent-file id ".jsonl"))
         (title (or (claude-reader--agent-info id 'description) id))
         (session-directory (or claude-reader--session-directory default-directory)))
@@ -2538,7 +2689,8 @@ as with `claude-reader-toggle': \\<claude-reader-mode-map>\\[quit-window] shows 
             claude-reader--session-directory session-directory)
       (claude-reader--reset file)
       (claude-reader--update)
-      ;; Unlike a session's, it is read from its start.
+      ;; Move to the start, where the user begins to read a subagent's
+      ;; conversation.
       (goto-char (point-min)))))
 
 (defun claude-reader-open-agent ()
