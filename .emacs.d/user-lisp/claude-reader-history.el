@@ -2,15 +2,16 @@
 
 ;;; Commentary:
 
-;; Lists and searches the Claude Code sessions of all projects, and opens
-;; them in claude-reader.
+;; Lists and searches the Claude Code sessions of all projects, and shows the
+;; chosen session in a reader, a buffer of claude-reader.el.
 ;;
-;; The search has no index.  Ripgrep finds the transcript lines that have the
-;; longest word, and Emacs parses only these, to match the message's text: a
-;; line also has much that the reader does not show.
+;; The search has no index.  Ripgrep finds the transcript lines that contain
+;; the longest of the words typed.  The word can be in a part of the line that
+;; the reader does not show, so Emacs then parses the lines found, and looks for
+;; all the words in the text of the messages.
 ;;
-;; The list previews the whole session.  That takes long for a large one, so
-;; a key typed meanwhile interrupts it.
+;; The list previews the whole conversation of the selected session.  A long
+;; conversation takes time to load, so typing a key interrupts the preview.
 
 ;;; Code:
 
@@ -25,7 +26,8 @@
 (declare-function consult--tofu-append "consult")
 
 (defcustom claude-reader-history-max-matches 500
-  "The number of messages after which a search stops, the newest sessions first."
+  "The number of matching messages after which a search stops.
+The newest sessions are searched first."
   :type 'natnum
   :group 'claude-reader)
 
@@ -34,7 +36,8 @@
 (defvar claude-reader-history--id-history nil)
 
 (defvar claude-reader-history--shown nil
-  "During a search, a hash table from transcripts to those of shown uuids.")
+  "During a search, a hash table from transcripts to the messages to show.
+Each value is a hash table whose keys are the uuids of the messages.")
 
 ;;; Ripgrep
 
@@ -42,20 +45,26 @@
   (expand-file-name "projects/" claude-reader-directory))
 
 (defun claude-reader-history--rg (files &rest args)
-  "Insert what ripgrep finds with ARGS in the transcripts FILES, or all if nil."
+  "Insert what ripgrep prints with ARGS for FILES, or all transcripts if nil.
+Each line starts with the name of the file and a NUL character."
   (let ((default-directory (claude-reader-history--root))
         (coding-system-for-read 'utf-8-unix)
         (coding-system-for-write 'utf-8-unix))
     (apply #'call-process "rg" nil '(t nil) nil
            "--no-config" "--no-ignore" "--no-heading" "--with-filename" "--null"
            "--no-line-number" "--color=never"
-           ;; A crash can leave NUL bytes in a transcript.
+           ;; A crash can leave NUL bytes in a transcript.  Without this option,
+           ;; ripgrep would take the transcript for a binary file, and not print
+           ;; the lines found.
            "--text"
-           ;; "." as the glob would not match below a symlink's name.
+           ;; Search ".", not the name of the projects directory.  If the
+           ;; projects directory is a symlink, ripgrep finds no file for the glob
+           ;; under that name.
            (append args (if files (cons "--" files) '("--glob=/*/*.jsonl" "--" "."))))))
 
 (defun claude-reader-history--each-line (function)
-  "Call FUNCTION with the file name of each line found, point being after it."
+  "Call FUNCTION with the file name of each line of ripgrep's output.
+Point is after the file name during the call."
   (goto-char (point-min))
   (let ((root (claude-reader-history--root))
         (name nil)
@@ -64,7 +73,8 @@
       (let ((next (pos-bol 2)))
         (when (search-forward "\0" next t)
           (let ((found (buffer-substring-no-properties (pos-bol) (1- (point)))))
-            ;; Expanding is slow, and a file's lines are together.
+            ;; `expand-file-name' is slow.  The lines of a file are together, so
+            ;; one call for each file is enough.
             (unless (equal found name)
               (setq name found
                     file (expand-file-name name root))))
@@ -75,14 +85,15 @@
 
 (defun claude-reader-history--titles (files)
   "Return a hash table from transcripts to titles.
-Read only the transcripts FILES, or all if nil.  The titles are as
-`claude-reader--newer-title' returns them."
+Read only the transcripts FILES, or all if nil.  A title is (RANK . TEXT),
+as in `claude-reader--newer-title'."
   (let ((titles (make-hash-table :test #'equal)))
     (with-temp-buffer
       (claude-reader-history--rg
        files "--regexp=^\\{\"type\":\"(custom-title|ai-title|last-prompt)\"")
-      ;; A long session has hundreds of titles, slow to parse.  From the newest,
-      ;; only an entry of a higher rank can replace the title already found.
+      ;; A long session has hundreds of titles, and parsing all of them is slow.
+      ;; Reverse the lines, to read the newest title first.  An older title is
+      ;; then parsed only if its type ranks higher than the title already found.
       (unless (bobp)
         (reverse-region (point-min) (point-max)))
       (claude-reader-history--each-line
@@ -110,15 +121,18 @@ Read only the transcripts FILES, or all if nil."
 
 (defun claude-reader-history--last-reply (file)
   "Return (TIME . TOTAL) for Claude's last message in FILE.
-TOTAL is the context's total tokens, from an earlier message if the last has
-none.  Both are nil if there is no such message."
+TIME is the timestamp of the message, a string.  TOTAL is the number of tokens
+in the context, from an earlier message if the last message does not have the
+number.  TIME or TOTAL is nil if not found."
   (let* ((size (file-attribute-size (file-attributes file)))
          (start size)
          (length 65536)
          (time nil)
          (total nil))
-    ;; Start with only the end of FILE, to be fast.  Claude Code can write a
-    ;; prompt_snapshot of hundreds of kilobytes after the last message.
+    ;; Read only the end of FILE first, because reading a long transcript is
+    ;; slow.  If the end does not have the number of tokens, read more.  Claude
+    ;; Code can write a prompt_snapshot entry of hundreds of kilobytes after the
+    ;; last message.
     (while (and (null total) (> start 0))
       (setq start (max 0 (- size length))
             length (* 4 length))
@@ -130,7 +144,9 @@ none.  Both are nil if there is no such message."
           (forward-line 0)
           (when-let* ((entry (ignore-errors
                                (save-excursion (claude-reader--parse-entry))))
-                      ;; The first line can be cut, and still parse as a number.
+                      ;; The text read can start in the middle of a line.  The
+                      ;; rest of the line can be valid JSON, such as a number,
+                      ;; without being an entry.
                       ((consp entry))
                       ((equal (alist-get 'type entry) "assistant")))
             (setq time (or time (alist-get 'timestamp entry))
@@ -139,22 +155,25 @@ none.  Both are nil if there is no such message."
 
 (defun claude-reader-history--sessions (&optional files)
   "Return the sessions of the transcripts FILES, or all if nil, newest first.
-Each is a plist with :file, :time, :title, :directory and :context, its total
-tokens or nil.  If there are none, return nil, or signal an error if FILES is
-nil."
+Each session is a plist with :file, :time, :title, :directory and :context.
+If there are no sessions, return nil, or signal an error if FILES is nil."
   (let ((titles (claude-reader-history--titles files))
         (sessions nil))
     (maphash
      (lambda (file directory)
        (when-let* ((attributes (file-attributes file))
-                   ;; Older versions kept the subagents' transcripts here too.
+                   ;; Skip the transcripts of subagents.  Older versions of
+                   ;; Claude Code kept them next to the other transcripts.
                    ((not (string-prefix-p "agent-" (file-name-nondirectory file)))))
          (pcase-let ((`(,time . ,total) (claude-reader-history--last-reply file)))
            (push (list :file file
-                       ;; The modification time can be later than Claude's last
-                       ;; message: Claude Code also writes to a transcript when
-                       ;; its session is only resumed and left.  The user's
-                       ;; last entry, which may be /exit, can be later too.
+                       ;; Use the time of Claude's last message, to show when
+                       ;; the conversation last continued.  The modification
+                       ;; time of the file can be later, because Claude Code
+                       ;; also writes to a transcript when the user resumes a
+                       ;; session and exits without sending a prompt.  The
+                       ;; user's last entry can also be later, for example
+                       ;; /exit.
                        :time (if time
                                  (date-to-time time)
                                (file-attribute-modification-time attributes))
@@ -199,14 +218,15 @@ nil."
   "How many previews were interrupted.")
 
 (defun claude-reader-history--lookup (&rest args)
-  "Look up the session as `consult--lookup-candidate' does with ARGS."
-  ;; Consult does not preview a candidate equal to the last one, even if that
-  ;; preview was interrupted, so make it differ.
+  "Return the session that `consult--lookup-candidate' finds with ARGS."
+  ;; Consult does not preview the same candidate twice in a row, even if the
+  ;; first preview was interrupted.  Add the number of interruptions, so that
+  ;; the candidate is different after an interrupted preview.
   (when-let* ((session (apply #'consult--lookup-candidate args)))
     `(,@session :interruptions ,claude-reader-history--interruptions)))
 
 (defun claude-reader-history--preview-buffer (session)
-  "Return a new reader of SESSION, or nil if the user typed meanwhile."
+  "Return a new reader of SESSION, or nil if typing interrupted the loading."
   (let ((buffer (claude-reader--transcript-buffer (plist-get session :file)
                                                   (plist-get session :directory)))
         (done nil))
@@ -240,14 +260,14 @@ nil."
                             (or (claude-reader-history--reader session)
                                 (car (push (claude-reader-history--preview-buffer session)
                                            made))))))
-           ;; If it was interrupted, keep showing the previous preview.
            (when (or buffer (null session))
              (funcall preview 'preview buffer))
            (when-let* ((window (and buffer (get-buffer-window buffer))))
              (claude-reader--scroll-to-end window))))
         ('return
          (funcall preview 'return nil)
-         ;; Opening the chosen session reuses its preview.
+         ;; Keep the preview of the chosen session, because opening the session
+         ;; shows the same buffer.
          (let ((chosen (and session (claude-reader-history--reader session))))
            (dolist (buffer made)
              (when (and (buffer-live-p buffer) (not (eq buffer chosen)))
@@ -257,7 +277,8 @@ nil."
 ;;; Search
 
 (defun claude-reader-history--shown-p (uuid file)
-  "Return non-nil unless the message UUID of FILE is in a branch the user left."
+  "Return non-nil if the reader of FILE shows the message UUID.
+The reader does not show the messages that the user discarded by rewinding."
   (gethash uuid
            (with-memoization (gethash file claude-reader-history--shown)
              (let* ((size (file-attribute-size (file-attributes file)))
@@ -268,19 +289,22 @@ nil."
                  (puthash (alist-get 'uuid entry) t uuids))))))
 
 (defun claude-reader-history--message (entry)
-  "Return the part for a message of the user or Claude in ENTRY, or nil."
+  "Return the part of ENTRY that is a message of the user or Claude, or nil."
   (seq-find (lambda (part) (memq (car part) '(prompt text)))
             (claude-reader--entry-parts entry)))
 
 (defun claude-reader-history--search-files (files words)
-  "Return the messages in FILES with all of WORDS, as (FILE UUID KIND TEXT)."
+  "Return the messages in FILES that have all of WORDS, in the order of FILES.
+Each message is (FILE UUID KIND TEXT), where KIND is `prompt' for a message of
+the user, and `text' for one of Claude."
   (let ((case-fold-search (claude-reader--ignore-case-p words))
         (longest (car (sort words :key #'length :reverse t)))
         (found nil))
     (with-temp-buffer
       (claude-reader-history--rg
        files "--fixed-strings" (if case-fold-search "--ignore-case" "--case-sensitive")
-       ;; As in JSON, without the quotes.
+       ;; Transcripts are JSON, so search for the word as JSON escapes it, but
+       ;; without the quotes that `json-serialize' puts around the word.
        (concat "--regexp=" (substring (decode-coding-string (json-serialize longest)
                                                             'utf-8)
                                       1 -1)))
@@ -297,7 +321,7 @@ nil."
                        (uuid (alist-get 'uuid entry))
                        ((claude-reader-history--shown-p uuid file)))
              (push (list file uuid (car message) text) found))))))
-    ;; Ripgrep reads the files in parallel.
+    ;; Ripgrep's output is in no fixed order.
     (sort (nreverse found)
           :key (lambda (match) (seq-position files (car match))))))
 
@@ -327,12 +351,15 @@ nil."
   (string-prefix-p claude-reader--btw-prefix (plist-get session :title)))
 
 (defun claude-reader-history--search (sessions input callback)
-  "Search SESSIONS for the words in INPUT, passing each batch's to CALLBACK."
+  "Search SESSIONS for the words in INPUT, and pass the candidates to CALLBACK.
+CALLBACK is called for every 20 sessions, with the candidates found in them."
   (when-let* ((words (split-string input nil t)))
     (let ((count 0)
           (seen (make-hash-table :test #'equal))
-          ;; A fork copies the messages before it, uuids included.  Side
-          ;; questions come last, for the original to be found first.
+          ;; The transcript of a side question (/btw) starts with copies of
+          ;; another session's messages, with the same uuids.  Search the side
+          ;; questions last, so that the original messages are found first,
+          ;; and the copies can be left out.
           (sessions (sort sessions
                           :key (lambda (session)
                                  (if (claude-reader-history--btw-p session) 1 0)))))
@@ -351,7 +378,9 @@ nil."
                    (mapcar
                     (pcase-lambda (`(,file ,uuid ,kind ,text))
                       (setq count (1+ count))
-                      ;; Consult looks a candidate up by its text.
+                      ;; Consult finds the chosen candidate by its text.  Add an
+                      ;; invisible suffix, to tell apart messages that have the
+                      ;; same text.
                       (consult--tofu-append
                        (propertize (claude-reader-history--match-line kind text words)
                                    'consult--candidate
@@ -362,8 +391,9 @@ nil."
 ;;; Commands
 
 (defun claude-reader-history--candidates (sessions &optional id)
-  "Return the lines of SESSIONS for Consult.
-With ID, a part of their ids, also show the ids, with ID highlighted."
+  "Return a Consult candidate for each of SESSIONS.
+If ID, a part of the session ids, is non-nil, also show the session ids, with ID
+highlighted."
   (let ((width (min 24 (apply #'max 0 (mapcar (lambda (session)
                                                 (string-width
                                                  (claude-reader-history--project session)))
@@ -416,16 +446,18 @@ OPTIONS are more options for `consult--read'."
 
 ;;;###autoload
 (defun claude-reader-find-session ()
-  "Choose a Claude Code session of any project by its id, and show it in a reader.
-Any part of the id, of two characters or more, finds it.
-\\<minibuffer-local-map>\\[next-history-element] inserts the id at point, if any."
+  "Choose a Claude Code session of any project by id, and show it in a reader.
+Type at least two characters from any part of the id.
+\\<minibuffer-local-map>\\[next-history-element] inserts the id that was at point, if any."
   (interactive)
   (require 'consult)
   (let ((files (file-expand-wildcards
                 (expand-file-name "*/*.jsonl" (claude-reader-history--root)))))
     (claude-reader-history--choose
      (consult--dynamic-collection
-         ;; With `apply-partially', Consult would also pass a callback.
+         ;; Use a function of one argument, to return the candidates.  Consult
+         ;; would also pass a callback to the result of `apply-partially',
+         ;; because the result accepts any number of arguments.
          (lambda (input) (claude-reader-history--find files input))
        :min-input 2)
      :prompt "Session id: "
@@ -434,7 +466,7 @@ Any part of the id, of two characters or more, finds it.
 
 ;;;###autoload
 (defun claude-reader-history-search ()
-  "Search the messages of all Claude Code sessions, and show the one chosen.
+  "Search the messages of all Claude Code sessions, and show the chosen message.
 A message matches if it has all the words typed.  Tool output is not searched."
   (interactive)
   (require 'consult)
