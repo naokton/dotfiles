@@ -35,6 +35,10 @@
     "Alist of (SESSION TERMINAL . SEND) for the open drafts.
 SEND is non-nil once the draft is finished to be sent.")
 
+  (defvar my/claude-draft-quotes nil
+    "Alist of (SESSION . QUOTE).
+Each QUOTE is added to the draft of its SESSION when that draft is shown.")
+
   (defvar-local my/claude-draft--file nil
     "The draft file that this `string-edit' buffer edits.")
 
@@ -97,7 +101,22 @@ SEND is non-nil once the draft is finished to be sent.")
         (my/claude-draft--edit-new draft file))
       (when target
         (with-current-buffer (window-buffer)
-          (my/claude-draft-send-mode)))))
+          (my/claude-draft-send-mode)))
+      (when-let* ((quote (alist-get session my/claude-draft-quotes nil nil #'equal)))
+        (setf (alist-get session my/claude-draft-quotes nil 'remove #'equal) nil)
+        (my/claude-draft--add-quote quote))))
+
+  (defun my/claude-draft--add-quote (quote)
+    "Add QUOTE to the end of the draft in the selected window, and put point below it."
+    (with-current-buffer (window-buffer)
+      (goto-char (point-max))
+      (unless (bobp)
+        (ensure-empty-lines 1))
+      (insert quote "\n\n")
+      (set-window-point nil (point)))
+    ;; Grow the window to fit the draft, up to half of the frame.
+    (fit-window-to-buffer nil (max (window-height) (/ (frame-height) 2))
+                          (window-height)))
 
   (defun my/claude-draft--edit-new (draft file)
     (string-edit nil (with-current-buffer draft (buffer-string))
@@ -761,8 +780,14 @@ Split a window only when no other window exists."
                 (args (alist-get 'args (process-attributes pid))))
       (equal (file-name-nondirectory (car (split-string args))) "claude")))
 
-  (defun my/ghostel-claude-compose ()
-    "Run Claude Code's /compose in this terminal by its key, C-x C-o."
+  (defun my/ghostel-claude-compose (&optional quote)
+    "Run Claude Code's /compose in this terminal by its key, C-x C-o.
+Add QUOTE, if non-nil, to the end of the draft."
+    ;; If a draft failed to open, its quote is still stored: replace it, or
+    ;; remove it if QUOTE is nil.
+    (setf (alist-get (claude-reader-terminal-session-id (current-buffer))
+                     my/claude-draft-quotes nil 'remove #'equal)
+          quote)
     (ghostel-send-key "x" "ctrl")
     (ghostel-send-key "o" "ctrl"))
 
@@ -819,12 +844,16 @@ current prompt draft with emacsclient."
   :autoload claude-reader-terminal-session-id
   :config
   (defun my/claude-reader-compose ()
-    "Compose a prompt for this reader's session below the reader."
+    "Compose a prompt for this reader's session below the reader.
+If the region is active, add it to the end of the draft as a quote."
     (interactive)
-    (with-current-buffer (claude-reader-terminal)
-      (unless (my/ghostel-claude-running-p)
-        (user-error "Claude Code is not running in this reader's terminal"))
-      (my/ghostel-claude-compose)))
+    (let ((quote (and (use-region-p)
+                      (claude-reader-quote (region-beginning) (region-end)))))
+      (with-current-buffer (claude-reader-terminal)
+        (unless (my/ghostel-claude-running-p)
+          (user-error "Claude Code is not running in this reader's terminal"))
+        (my/ghostel-claude-compose quote))
+      (deactivate-mark)))
   (keymap-set claude-reader-mode-map "e" #'my/claude-reader-compose))
 
 (leaf ultra-scroll
