@@ -698,29 +698,34 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
 
 ;;; Tables
 
-;; `markdown-ts-view-mode' shows a table as its source in `fixed-pitch',
-;; without aligning the columns, and `markdown-ts-table-align-table' counts
-;; characters, not columns, so it misaligns CJK text.  Even padded to
-;; `string-width', a row drifts when a glyph is not exactly as wide as the
-;; columns it counts for, as CJK fallback fonts often are.  So the padding
-;; before each pipe is also displayed as a space stretching to the pipe's
-;; column, which puts every pipe on the grid whatever the fonts.
+;; `markdown-ts-view-mode' shows the source of a table, without aligning the
+;; columns.  `markdown-ts-table-align-table' cannot align CJK text, because it
+;; counts characters, not columns.  Padding each cell to its `string-width' is
+;; not enough either, because a CJK character is often not exactly as wide as
+;; two columns.  So the reader pads the cells with spaces, and displays the
+;; spaces before each pipe as one space that stretches to the pipe's column.
 ;;
-;; A table wider than the window has its cells wrapped: a row becomes
-;; several, with a row of dashes between rows.  The table keeps its cells
-;; in a text property, to be wrapped again when the width changes.
-;; Markdown allows a header only one line, so the parser takes all but the last
-;; line of a wrapped header for a paragraph, along with any text right above.
-;; So the inline parser skips headers, and font-lock gives them their faces.
+;; The pipes are displayed as spaces, and the rows of dashes as lines.  The
+;; text of the buffer keeps both, so a copied table is still Markdown.
 ;;
-;; A CJK font's lines are often taller than the others, which would make the
-;; rows uneven, so its characters are displayed smaller, as agent-shell does,
-;; and cells are wrapped and padded by the width they have then.
-;; Pipes are displayed as spaces, and rows of dashes as lines.  The text keeps
-;; both, so a copied table is still Markdown.
+;; The lines of a CJK font are often taller than those of other fonts, which
+;; would make the height of the rows uneven.  So CJK characters are displayed
+;; smaller, and cells are wrapped and padded by the width of the smaller
+;; characters.
 ;;
-;; The markdown grammar has no inline markup in cells, so the mode would
-;; show the source of a link in one.
+;; The cells of a table wider than the window are wrapped.  A row then takes
+;; several lines, and a row of dashes separates the rows.  The table keeps its
+;; cells in a text property, to be wrapped again when the window's width
+;; changes.
+;;
+;; In Markdown, the header of a table is a single line.  If a header is wrapped,
+;; the parser takes all its lines but the last for a paragraph, together with
+;; any text right above.  The header would then look like a paragraph, so the
+;; inline parser skips headers, and font-lock puts the header faces on them.
+;;
+;; The markdown grammar parses no inline markup in cells, so the mode would show
+;; the source of a link there.  The reader replaces the source with the text of
+;; the link, and makes the text a button.
 
 (defconst claude-reader--link-query
   (treesit-query-compile
@@ -736,12 +741,15 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
                                                     start (point)))))))
 
 (defun claude-reader--cell-links (cell)
-  "Return CELL with only the text of its links, marked with `claude-reader-link'."
+  "Return CELL with each link replaced by its text.
+The text has the destination of the link as `claude-reader-link'."
   (if (not (string-match-p ":\\|](" cell))
       cell
     (with-current-buffer (get-buffer-create " *claude-reader-cell*" t)
       (erase-buffer)
-      ;; The grammar takes $...$ as math, with no links in it.
+      ;; Replace each $ with another character of the same length, only to
+      ;; find the links.  The grammar takes the text between two $ for math, and
+      ;; finds no links there.
       (insert (string-replace "$" "_" cell))
       (let ((links
              (and (string-search "](" cell)
@@ -752,7 +760,8 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
             (rest (point-max)))
         (erase-buffer)
         (insert cell)
-        ;; From the last, so the positions of the others stay valid.
+        ;; Start from the last link, so that the positions of the other links
+        ;; stay valid.
         (pcase-dolist (`((,beg . ,end) (,text-beg . ,text-end) (,dest-beg . ,dest-end))
                        (nreverse links))
           (claude-reader--mark-urls end rest)
@@ -769,7 +778,8 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
       (buffer-string))))
 
 (defun claude-reader--split-row (line)
-  "Return the trimmed cells of the table row LINE."
+  "Return the trimmed cells of the table row LINE.
+Each cell is converted by `claude-reader--cell-links'."
   (let ((row (replace-regexp-in-string "\\\\|" "\0" (string-trim line) t t)))
     (setq row (string-remove-suffix "|" (string-remove-prefix "|" row)))
     (mapcar (lambda (cell)
@@ -778,7 +788,8 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
             (split-string row "|"))))
 
 (defvar claude-reader--cjk-ratio 1
-  "The displayed width of CJK characters, relative to their `string-width'.")
+  "The displayed width of CJK characters, relative to their `string-width'.
+The value is bound for each table by `claude-reader--format-table'.")
 
 (defun claude-reader--columns (text)
   "Return the width in columns, maybe a fraction, that TEXT is displayed in."
@@ -788,14 +799,16 @@ KIND and the keys of PLIST, of which TIME is an ISO 8601 time, are:
 
 (defun claude-reader--space-to (n column)
   "Return N spaces, displayed as one that stretches to COLUMN."
-  ;; In widths of the font, as a bare number would ignore `text-scale-mode'.
+  ;; Give COLUMN in widths of the font.  A bare number would ignore the size set
+  ;; by `text-scale-mode'.
   (propertize (make-string n ?\s)
               'claude-reader-display `(space :align-to (,column . width))))
 
 (defun claude-reader--pad (text width chars align column)
   "Return TEXT padded with spaces, and one more space on each side.
-CHARS is the padded width by `string-width', and WIDTH the width it is
-displayed in, from COLUMN.  ALIGN is left, right, center or unspecified."
+CHARS is the `string-width' to pad TEXT to, for when the text is copied.
+WIDTH is the width to display TEXT in, starting at COLUMN.
+ALIGN is left, right, center or unspecified."
   (let* ((part (pcase align ('right 1) ('center 0.5) (_ 0)))
          (gap (max 0 (- chars (string-width text))))
          (left (floor (* part gap)))
@@ -805,7 +818,7 @@ displayed in, from COLUMN.  ALIGN is left, right, center or unspecified."
             (claude-reader--space-to (- (1+ gap) left) (+ column width 1)))))
 
 (defun claude-reader--fit-widths (widths width)
-  "Return the column WIDTHS, the widest reduced until the table fits in WIDTH.
+  "Return the column WIDTHS, with the widest reduced to fit the table in WIDTH.
 No column is reduced below 8, even if the table does not fit then."
   (let ((room (- width 1 (* 3 (length widths))))
         (cap (apply #'max widths))
@@ -817,22 +830,23 @@ No column is reduced below 8, even if the table does not fit then."
 
 (defun claude-reader--wrap-cell (text width)
   "Return the cell TEXT as a list of lines displayed in at most WIDTH columns.
-Break it at spaces and between Japanese characters, or else in a word."
+Break TEXT at spaces and between Japanese characters, or else in a word."
   (if (<= (claude-reader--columns text) width)
       (list text)
     (with-temp-buffer
       (insert text)
       (goto-char (point-min))
-      ;; Not `fill-region', which counts a CJK character as two columns.
+      ;; Do not use `fill-region', which counts a CJK character as two
+      ;; columns.
       (let ((kinsoku-limit 1)
-            ;; Else no line ends after a period with one space.
+            ;; Allow a line to end after a period with only one space.
             (sentence-end-double-space nil)
             (lines nil))
         (while (not (eobp))
           (let ((beg (point))
                 (room width))
             (while-let ((char (char-after))
-                        ;; Not `claude-reader--columns', too slow per character.
+                        ;; `claude-reader--columns' would be too slow here.
                         (left (- room (* (char-width char)
                                          (if (aref (char-category-set char) ?|)
                                              claude-reader--cjk-ratio
@@ -842,8 +856,8 @@ Break it at spaces and between Japanese characters, or else in a word."
               (forward-char 1))
             (unless (eobp)
               (let ((end (point)))
-                ;; Kinsoku may otherwise make a line longer than WIDTH, to
-                ;; keep a 、 off the start of the next.
+                ;; Do not go past END.  To keep a 、 off the start of the next
+                ;; line, `fill-move-to-break-point' can move beyond WIDTH.
                 (setq fill-column (current-column))
                 (forward-char 1)
                 (fill-move-to-break-point beg)
@@ -855,10 +869,10 @@ Break it at spaces and between Japanese characters, or else in a word."
 
 (defun claude-reader--format-row (cells widths chars &optional aligns)
   "Return the table row of CELLS, aligned, with its cells wrapped to WIDTHS.
-It is several lines if a cell is.  CHARS are the columns' widths by
-`string-width', and ALIGNS their alignments.
-The parser ends a table at a row of spaces, so an empty row gets a
-no-break space, displayed as padding too."
+The row has several lines if a cell is wrapped.  CHARS are the widths of the
+columns by `string-width', and ALIGNS are their alignments."
+  ;; Put a no-break space in an empty row, because the parser would end the
+  ;; table at a row of spaces.  The no-break space is displayed as padding.
   (when (seq-every-p #'string-empty-p cells)
     (setq cells (list (propertize "\u00a0"
                                   'claude-reader-display '(space :align-to (3 . width))))
@@ -885,19 +899,21 @@ no-break space, displayed as padding too."
 (defun claude-reader--draw-rule (row widths char)
   "Return the table row ROW displayed as a line of CHAR across the column WIDTHS."
   (concat
-   ;; Stretched, not shown as a space: a line wider than the window would wrap
-   ;; there, leaving an empty line above.
+   ;; Stretch the first character, and do not display it as " ".  A line wider
+   ;; than the window would wrap after the space, and leave an empty line above.
    (propertize (substring row 0 1) 'claude-reader-display '(space :width (1 . width)))
    (propertize (substring row 1) 'claude-reader-display
                (propertize
-                ;; Two spaces and a pipe per column, but the last pipe.
+                ;; Each column also has two spaces and a pipe.  Leave out the
+                ;; last pipe.
                 (make-string (+ (apply #'+ widths) (* 3 (length widths)) -1) char)
                 'face 'claude-reader-table-rule))))
 
 (defun claude-reader--row-rule (widths chars)
   "Return the dashes between the rows of a wrapped table, displayed as a line."
   (claude-reader--draw-rule
-   ;; With spaces, or the parser takes the row above for a header.
+   ;; Put spaces between the dashes.  Otherwise the parser would take the row
+   ;; above for a header.
    (claude-reader--format-row
     (mapcar (lambda (width)
               (string-join (make-list (/ (1+ width) 2) "-") " "))
@@ -906,20 +922,24 @@ no-break space, displayed as padding too."
    widths ?─))
 
 (defun claude-reader--height (scale)
-  ;; A bare number would be relative to the default face, which
-  ;; `text-scale-mode' changes but a `fixed-pitch' with its own size ignores.
+  ;; Multiply the height of the current face.  A bare number would multiply the
+  ;; height of the default face, which `text-scale-mode' changes.  A
+  ;; `fixed-pitch' face with its own size does not follow that change.
   `(height (* ,scale height)))
 
 (defun claude-reader--text-size (text &optional scale)
-  "Return the width and height in pixels of TEXT in a table, its font times SCALE."
+  "Return the width and height in pixels of TEXT in a table.
+If SCALE is non-nil, the font size of TEXT is multiplied by SCALE."
   (let ((remapping face-remapping-alist))
     (with-temp-buffer
-      ;; `variable-pitch-mode' changes the font of CJK text in tables too.
+      ;; Use the reader's remapping, because `variable-pitch-mode' also changes
+      ;; the font of CJK text in tables.
       (setq-local face-remapping-alist remapping)
       (insert (propertize text 'face 'fixed-pitch
                           'display (and scale (claude-reader--height scale))))
       (let ((size (buffer-text-pixel-size)))
-        ;; It leaves out what the window has scrolled of its top line.
+        ;; `buffer-text-pixel-size' does not count the part of the top line that
+        ;; the window has scrolled out of view, so add that part.
         (cons (car size) (+ (cdr size) (window-vscroll nil t)))))))
 
 (defun claude-reader--scale-cjk (table scale)
@@ -947,10 +967,11 @@ no-break space, displayed as padding too."
 
 (defun claude-reader--format-table (rows &optional width)
   "Return the table ROWS aligned, and wrapped to WIDTH if non-nil.
-WIDTH is in columns of the unscaled font."
+Each of ROWS is a list of cells, and the second row is the row of dashes.
+WIDTH is in columns of the font before `text-scale-mode' changes its size."
   (let* ((latin (claude-reader--text-size "a"))
          (scale (/ (float (cdr latin)) (cdr (claude-reader--text-size "あ"))))
-         ;; Nil if they are as tall already.
+         ;; Do not scale CJK characters that are not taller.
          (scale (and (< scale 1) scale))
          (claude-reader--cjk-ratio
           (/ (car (claude-reader--text-size "あ" scale)) 2.0 (car latin)))
@@ -975,7 +996,7 @@ WIDTH is in columns of the unscaled font."
                      (claude-reader--fit-widths
                       widths (floor (* width (frame-char-width)) (car latin)))
                    widths))
-         ;; By `string-width', to align the text too, for when it is copied.
+         ;; Also align the text by `string-width', for when the table is copied.
          (chars (seq-mapn (lambda (width chars)
                             (min chars
                                  (ceiling width (min 1 claude-reader--cjk-ratio))))
@@ -1004,7 +1025,7 @@ WIDTH is in columns of the unscaled font."
 ;;; Buttons
 
 (defun claude-reader--select-clicked-window ()
-  ;; `push-button' does not select the window clicked.
+  ;; `push-button' does not select the window that was clicked.
   (when (mouse-event-p last-command-event)
     (select-window (posn-window (event-start last-command-event)))))
 
@@ -1016,14 +1037,15 @@ WIDTH is in columns of the unscaled font."
          'help-echo help
          'face 'claude-reader-fold
          'follow-link t
-         ;; Above the part's overlay and its face.
+         ;; Show the button's face above the face of the overlay around it.
          'priority 1
          properties))
 
 (defun claude-reader-next-button (n)
   "Move to the Nth next button that no fold hides."
   (interactive "p")
-  ;; Point would move out of a button that starts with hidden markup.
+  ;; Keep point on the button.  If the button starts with hidden markup, Emacs
+  ;; would move point out of the button after the command.
   (setq disable-point-adjustment t)
   (dotimes (_ (abs n))
     (let ((start (point))
@@ -1044,23 +1066,27 @@ WIDTH is in columns of the unscaled font."
 
 ;;; Links
 
-;; `markdown-ts-mode' passes a link's destination to `find-file' as is, so
-;; a file:LINE, file#heading or file:// link opens a new empty file, and
-;; it links no file name in plain text or code.  The reader opens files
-;; itself, in a window other than its own.
+;; `markdown-ts-mode' passes the destination of a link to `find-file'
+;; unchanged, so a file:LINE, file#heading or file:// link opens a new empty
+;; file.  The mode also makes no links from file names in plain text or code.
+;; So the reader makes links from file names, and opens the files of all links
+;; itself, in another window.
 
 (defconst claude-reader--file-regexp
   (concat "\\(?:^\\|[^[:alnum:]_./~-]\\)"
           "\\([~[:alnum:]_.-]*/[^] \t\n:\"<>(){}[`'、。，．）」』]*"
           "[^] \t\n:\"<>(){}[`'.,;!?、。，．）」』]\\)"
           "\\(?::\\([0-9]+\\)\\(?::\\([0-9]+\\)\\)?\\)?")
-  "Regexp matching a file name, group 1, with an optional :LINE[:COL].
-The name is as in `ghostel-file-detection-path-regex', but also ends at
-Japanese punctuation.")
+  "Regexp matching a file name, with an optional :LINE[:COL].
+The name, LINE and COL are groups 1, 2 and 3.
+A file name is as in `ghostel-file-detection-path-regex', but also ends
+before Japanese punctuation.")
 
 (defun claude-reader--open-from (button function &rest args)
   "Call FUNCTION with ARGS to open the file that BUTTON names."
-  ;; Not when the message is shown: a subagent's worktree may go later.
+  ;; Find the directory now, not when the message is inserted, because the
+  ;; worktree of a subagent can be removed in between.
+  ;; `claude-reader--agent-directory' then finds another directory.
   (let* ((id (or (get-char-property (button-start button) 'claude-reader-agent)
                  claude-reader--agent-id))
          (default-directory (if id
@@ -1088,12 +1114,12 @@ heading's fragment.  A relative NAME is relative to `default-directory'."
   (not (or (string-prefix-p "#" url)
            (and (string-match-p "\\`[a-z][a-z0-9+.-]*:" url)
                 (not (string-match-p "\\`file:" url))
-                ;; NAME:LINE has no scheme.
+                ;; In NAME:LINE, NAME is not the scheme of a URL.
                 (not (string-match-p "\\`[^:/]+:[0-9]+\\(?::[0-9]+\\)?\\'"
                                      url))))))
 
 (defun claude-reader--open-link (url)
-  "Open the file a Markdown link's destination URL names.
+  "Open the file that URL, the destination of a Markdown link, names.
 URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
   (let ((name (or (ghostel--file-uri-decode
                    (replace-regexp-in-string "\\`file://\\(localhost\\)?" "" url))
@@ -1112,8 +1138,7 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
     (claude-reader--open-file name line col heading)))
 
 (defun claude-reader--mark-links (text)
-  "Mark the existing files' names in TEXT with `claude-reader-link'."
-  ;; Before their table is wrapped, which may break them.
+  "Return TEXT with `claude-reader-link' on the names of existing files."
   (with-temp-buffer
     (insert text)
     (goto-char (point-min))
@@ -1123,18 +1148,21 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
             (link (mapcar #'match-string-no-properties '(1 2 3))))
         (unless (or (equal (buffer-substring (max (point-min) (- start 2)) start)
                            "](")
-                    ;; The rest of a URL, as in https://host/path.
+                    ;; Skip the rest of a URL, such as //host/path.
                     (eq (char-before start) ?:)
                     (not (string-match-p "[[:alnum:]]" (car link)))
                     (not (file-exists-p (expand-file-name (car link)))))
           (put-text-property start stop 'claude-reader-link link))
-        ;; The anchor before a name may be the end of the last match.
+        ;; Go back to the end of the name.  The character after the name can be
+        ;; the one that must come before the next name.
         (goto-char stop)))
     (buffer-string)))
 
 (defun claude-reader--make-links (beg end)
-  "Make the text marked with `claude-reader-link' from BEG to END into buttons."
-  ;; Overlays, as font-lock manages the `button' text property.
+  "Make the text marked with `claude-reader-link' from BEG to END into buttons.
+The value of `claude-reader-link' is (NAME LINE COL) for a file name in the
+text, or the destination of a Markdown link."
+  ;; Use overlays, because font-lock would remove the `button' text property.
   (let ((pos beg))
     (while (setq pos (text-property-not-all pos end 'claude-reader-link nil))
       (let ((next (next-single-property-change pos 'claude-reader-link nil end))
@@ -1160,11 +1188,12 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
                      'help-echo (if (consp link) (car link) link))
         (setq pos next)))))
 
-;; A Markdown link's own button calls `find-file' on its destination, and
-;; `markdown-ts--fontify-bare-uri' puts mailto: before a bare URL too.
+;; `markdown-ts--fontify-bare-uri' calls `markdown-ts--make-link-button' with
+;; mailto: before every bare URL, so remove mailto: before a scheme.
 (define-advice markdown-ts--make-link-button
     (:around (make beg end url) claude-reader)
-  "Open files with `claude-reader--open-link', and leave table links to the reader."
+  "Open files with `claude-reader--open-link', and ignore links in tables.
+`claude-reader--make-links' already makes the buttons in tables."
   (let ((dest (replace-regexp-in-string
                "\\`mailto:\\([a-z]+:\\)" "\\1"
                (markdown-ts--unbracket-destination url))))
@@ -1193,7 +1222,8 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
                                      "fenced_code_block_delimiter")))))
          (unless (cdr fences)
            (string-trim (treesit-node-text (car fences) t)))))
-      ;; The HTML blocks that a blank line does not end.
+      ;; Only these HTML blocks need a closing text.  A blank line ends the
+      ;; others.
       ("html_block"
        (let ((end (cond ((string-match "\\`<\\(pre\\|script\\|style\\|textarea\\)\\(?:[ \t\n>]\\|\\'\\)"
                                        text)
@@ -1207,34 +1237,39 @@ URL may be a file: URL, and may end in :LINE[:COL] or in #HEADING."
 
 (defconst claude-reader--table-query
   (treesit-query-compile 'markdown '((pipe_table) @table))
-  "Query for the tables of a message, compiled once as that takes long.")
+  "Query for the tables of a message, compiled once because compiling is slow.")
 
 (defun claude-reader--markdown-block (text &optional width)
-  "Return the Markdown TEXT, a part of its own, ready to insert.
-Align the columns of its tables, and fit them in WIDTH if non-nil.  Close
-a code or HTML block left open, as in a pasted output or a cut reply: the
-parts share one document, so it would run on through every later part."
-  ;; Creating a parser takes most of the time, and few messages need one.
+  "Return TEXT, the Markdown of a whole part, ready to insert.
+Align the columns of its tables, and fit the tables in WIDTH if non-nil.
+Also close a code or HTML block that TEXT leaves open, as a pasted output
+or a reply cut short can.  All parts are in one document, so an open block
+would include every later part."
+  ;; Return TEXT at once if it has no table and no such block.  Creating a
+  ;; parser is slow, and few messages need one.
   (if (not (string-match-p "^[ \t]*[|<]\\|```\\|~~~" text))
       text
     (let ((reader (current-buffer)))
-      ;; Kept, with its parser: creating one looks the grammar up on disk.
+      ;; Keep this buffer and its parser for the next call.  To create
+      ;; a parser, Emacs looks for the grammar on the disk.
       (with-current-buffer (get-buffer-create " *claude-reader-markdown*" t)
         (erase-buffer)
         (insert text "\n")
-        ;; Read the nodes before the edits, which outdate them.
+        ;; Read the nodes before editing the buffer, which makes them outdated.
         (let* ((last (treesit-parser-root-node (treesit-parser-create 'markdown)))
                (tables (mapcar #'treesit-node-start
                                (treesit-query-capture last claude-reader--table-query
                                                       nil nil t))))
-          ;; A block left open runs to the end, so it is the last one; one in
-          ;; a list or quote ends with it.
+          ;; Look only at the last block, because an open block continues to the
+          ;; end of the text.  In a list or a quote, an open block ends with the
+          ;; list or quote, and needs no closing.
           (while (member (treesit-node-type last) '("document" "section"))
             (setq last (treesit-node-child last -1 t)))
           (when-let* ((end (and last (claude-reader--block-end last))))
             (goto-char (point-max))
             (insert end "\n"))
-          ;; From the last, so the positions of the others stay valid.
+          ;; Start from the last table, so that the positions of the other
+          ;; tables stay valid.
           (dolist (start (nreverse tables))
             (goto-char start)
             (beginning-of-line)
@@ -1245,27 +1280,30 @@ parts share one document, so it would run on through every later part."
                 (when (cdr lines)
                   (delete-region beg (point))
                   (insert (with-current-buffer reader
-                            ;; There, to measure in the reader's fonts.
+                            ;; Measure the text with the fonts of the reader.
                             (claude-reader--format-table
                              (mapcar #'claude-reader--split-row lines) width))
                           "\n"))))))
         (buffer-substring (point-min) (1- (point-max)))))))
 
 (defun claude-reader--insert-markdown (text)
-  "Insert the Markdown TEXT, a part of its own, and a newline.
-Align its tables, and make the names of files in it into buttons."
+  "Insert TEXT, the Markdown of a whole part, and a newline.
+Align the tables.  Make buttons from links in tables and from names of existing files."
   (let ((beg (point)))
+    ;; Mark the file names before the tables are wrapped, because wrapping can
+    ;; break a file name into two lines.
     (insert (claude-reader--markdown-block (claude-reader--mark-links text)
                                            claude-reader--width)
             "\n")
     (claude-reader--make-links beg (point))))
 
 (defun claude-reader--wrap-tables (window)
-  "Fit the tables of the reader in WINDOW in the width of its text.
-Do nothing if the width is the same as before.  When several windows show
-the reader, the narrowest counts."
+  "Fit the tables of the reader in WINDOW to the width of the window's text.
+If several windows show the reader, use the width of the narrowest.  Do
+nothing if the width has not changed."
   (with-current-buffer (window-buffer window)
-    ;; A line as wide as the window wraps on a text terminal.
+    ;; Leave one column free, because a line as wide as the window wraps on a
+    ;; text terminal.
     (let* ((windows (get-buffer-window-list nil nil t))
            (width (1- (apply #'min (mapcar #'window-body-width windows))))
            (folds nil)
@@ -1285,21 +1323,23 @@ the reader, the narrowest counts."
                                    (get-text-property mark 'claude-reader-table-row))
                                  inside))
                    (table (claude-reader--format-table (prop-match-value match) width)))
-              ;; Not at BEG: its character is kept below, with an old layout.
+              ;; Read the layout at the second character.  The first character
+              ;; is not replaced below, so its layout can be an old one.
               (unless (equal (get-text-property 1 'claude-reader-layout table)
                              (get-text-property (1+ beg) 'claude-reader-layout))
                 (when-let* ((fold (get-char-property beg 'claude-reader-fold))
                             ((<= beg (overlay-start fold))))
                   (push fold folds))
-                ;; Keep the first character, a pipe, with the uuid of its
-                ;; part, and insert first, so that markers at END stay there.
+                ;; Keep the first character, a pipe, which has the uuid of the
+                ;; part.  Insert the new table before deleting the old one, so
+                ;; that markers at END stay after the table.
                 (goto-char (1+ beg))
                 (insert (substring table 1))
                 (put-text-property beg (point) 'claude-reader-uuid
                                    (get-text-property beg 'claude-reader-uuid))
                 (delete-char (- end beg 1))
-                ;; The marks are at the end of the table now: move them back
-                ;; to the start of their rows.
+                ;; The marks inside the old table are now at the end of the new
+                ;; table.  Move each mark to the start of the same row.
                 (seq-mapn (lambda (mark row)
                             (set-marker mark (text-property-any
                                               beg (point) 'claude-reader-table-row row)))
@@ -1311,7 +1351,7 @@ the reader, the narrowest counts."
                         (set-window-start w start t))
                       (set-window-point w point))
                     windows starts points))
-        ;; A fold that starts in a table lost its place.
+        ;; Set the start of each fold that started in a replaced table.
         (mapc #'claude-reader--fit-fold (delete-dups folds))))))
 
 (defun claude-reader--rewrap-tables ()
@@ -1322,9 +1362,10 @@ the reader, the narrowest counts."
 
 ;;; Folding
 
-;; Folding changes no text, only an overlay's `invisible' property, so all
-;; positions stay.  Tool calls are not folded: their input and output, which
-;; are often long and seldom read, are only inserted when they are opened.
+;; Folding only sets the `invisible' property of an overlay.  The text does not
+;; change, so all positions stay valid.  Tool calls are not folded.  The input
+;; and output of a tool call, which are often long and seldom read, are
+;; inserted when the user opens the call, and deleted when the user closes it.
 
 (defvar-keymap claude-reader-fold-button-map
   :parent button-map
@@ -1332,9 +1373,11 @@ the reader, the narrowest counts."
   "<backtab>" #'claude-reader-toggle-turns)
 
 (defun claude-reader--fold-start (beg end)
-  "Return where to fold the text from BEG to END, and how many lines that hides.
-A table row counts as one line however it is wrapped: the width is not
-known yet when the first prompts are inserted."
+  "Return (START . HIDDEN) to fold the text from BEG to END.
+START is where the hidden text starts, and HIDDEN is its number of lines.
+A long line counts as one line for every `claude-reader--prompt-columns'.
+A table row counts as one line even if the row is wrapped, because the
+width of the window is not known when the first prompts are inserted."
   (save-excursion
     (goto-char beg)
     (let ((max (max 1 (or claude-reader-prompt-max-lines most-positive-fixnum)))
@@ -1351,7 +1394,8 @@ known yet when the first prompts are inserted."
             (save-excursion
               (if table
                   (forward-line (- max lines))
-                ;; Not `move-to-column', which passes over hidden text.
+                ;; Do not use `move-to-column', which does not count hidden
+                ;; text.
                 (forward-char (length (truncate-string-to-width
                                        line (* (- max lines)
                                                claude-reader--prompt-columns)))))
@@ -1381,14 +1425,16 @@ known yet when the first prompts are inserted."
     (when (eq folded (overlay-get fold 'claude-reader-open))
       (push id claude-reader--toggled))
     (unless folded
-      ;; `visual-wrap-prefix-mode' finds no indent for a list in hidden text.
+      ;; Fontify the text again, now that the text is visible.  In hidden text,
+      ;; `visual-wrap-prefix-mode' cannot find the indent of a list.
       (jit-lock-refontify (overlay-start fold) (overlay-end fold)))))
 
 (defun claude-reader--make-fold (start end button label id &optional open)
   "Return a new fold from START to END, folded at first unless OPEN.
-Its BUTTON shows LABEL, if non-nil, while it is folded.  ID, such as
-the uuid of its transcript entry, is what `claude-reader--toggled' keeps.
-An OPEN fold takes in text inserted at its end."
+If LABEL is non-nil, BUTTON shows LABEL while the text is folded.  ID, such
+as the uuid of the transcript entry, identifies the fold.  If ID is in
+`claude-reader--toggled', the fold starts in the opposite state.  Text
+inserted at the end of an OPEN fold becomes part of the fold."
   (let ((fold (make-overlay start end nil nil open)))
     (overlay-put fold 'claude-reader-button button)
     (overlay-put fold 'claude-reader-label label)
@@ -1402,7 +1448,9 @@ An OPEN fold takes in text inserted at its end."
     fold))
 
 (defun claude-reader--set-fold-part (fold beg &optional end)
-  "Make TAB toggle the overlay FOLD from BEG to END, or to point."
+  "Make TAB between BEG and END toggle the overlay FOLD.
+If END is nil, use point.
+When FOLD is closed, windows that started in its text start at BEG."
   (let ((part (make-overlay beg (or end (point)))))
     (overlay-put part 'claude-reader-fold fold)
     (overlay-put fold 'claude-reader-part part)))
@@ -1412,28 +1460,32 @@ An OPEN fold takes in text inserted at its end."
   (nth 3 prompt))
 
 (defun claude-reader--insert-fold-button (&optional text)
-  "Insert a button that opens or closes the message or tool call it is in.
-It is TEXT in the look of the text around it, or \"Show less\"."
+  "Insert a button that opens or closes the message or tool call around it.
+The button shows TEXT in the face of the surrounding text, or \"Show less\"
+if TEXT is nil."
   (claude-reader--insert-button
    (or text "↑ Show less")
    (lambda (button)
      (claude-reader--toggle-at (overlay-start button)))
    "Open or close this"
-   ;; TAB from a link would get stuck here.
+   ;; Skip this button when TAB moves from a link to the next.  On this button,
+   ;; TAB opens or closes the fold, so the next TAB would not move on.
    'skip t
    'keymap claude-reader-fold-button-map
    'face (unless text 'claude-reader-fold)))
 
 (defun claude-reader--insert-fold-button-below ()
-  ;; Do not show the empty line that keeps the button out of the last block.
+  ;; Hide the empty line before the button.  The empty line is needed to keep
+  ;; the button out of the last Markdown block.
   (put-text-property (1- (point)) (point) 'claude-reader-invisible t)
   (insert "\n")
   (claude-reader--insert-fold-button))
 
 (defun claude-reader--insert-fold (text uuid)
-  "Fold the prompt UUID from TEXT to point; return nil if it is short."
+  "Fold the prompt UUID, whose text is from TEXT to point, and return the fold.
+Return nil if the prompt is too short to fold."
   (pcase-let ((`(,start . ,hidden) (claude-reader--fold-start text (point))))
-    ;; The button would take the place of a single line.
+    ;; Do not hide a single line, because the button also takes a line.
     (when (> hidden 1)
       (let ((end (point))
             (button (claude-reader--insert-fold-button-below)))
@@ -1445,21 +1497,23 @@ It is TEXT in the look of the text around it, or \"Show less\"."
 
 (defun claude-reader--closed-fold (pos)
   "Return the fold that hides POS, or nil."
-  ;; Not `invisible-p': many links start with hidden markup.
+  ;; Do not use `invisible-p', which is also non-nil at the hidden markup that
+  ;; many links start with.
   (seq-find (lambda (ov)
               (and (overlay-get ov 'claude-reader-button)
                    (overlay-get ov 'invisible)))
             (overlays-at pos)))
 
 (defun claude-reader--start-windows-at (pos start end)
-  "Show POS at the top of the windows that start in the text from START to END.
-That text is being closed.  A window whose point is at the end of the
-buffer shows the end instead."
+  "Show POS at the top of the windows that start between START and END.
+The text between START and END is being closed.  If the window's point is at the end
+of the buffer, show the end at the bottom instead."
   (dolist (win (get-buffer-window-list nil nil t))
     (when (<= start (window-start win) end)
       (if (/= (window-point win) (point-max))
           (set-window-start win pos)
-        ;; Show the end, as this window follows new messages.
+        ;; A window with point at the end follows new messages, so show the
+        ;; end.
         (with-selected-window win
           (recenter -1))))))
 
@@ -1472,7 +1526,8 @@ buffer shows the end instead."
   (dolist (fold folds)
     (let ((start (overlay-start fold))
           (end (overlay-end fold)))
-      ;; Leave a point at the end there, to follow new messages.
+      ;; Do not move point from the end of the buffer, where the reader follows
+      ;; new messages.
       (when (and (<= start (point) end) (not (eobp)))
         (goto-char (overlay-start (overlay-get fold 'claude-reader-button))))
       (claude-reader--start-windows-at
@@ -1482,7 +1537,8 @@ buffer shows the end instead."
   (if (not (overlay-get fold 'invisible))
       (claude-reader--close-folds (list fold))
     (claude-reader--set-fold fold nil)
-    ;; Redisplay would scroll down to a point below the text.
+    ;; Move point to the start of the opened text.  If point stayed below the
+    ;; text, redisplay would scroll down to point.
     (when (<= (overlay-start fold) (point))
       (goto-char (overlay-start fold)))))
 
@@ -1498,18 +1554,19 @@ buffer shows the end instead."
 
 (defun claude-reader-toggle-fold ()
   "Open or close the innermost thing that point is in.
-That is a tool call, a subagent's report, a long prompt's text or, on the
-line with a prompt's time and everywhere else, the turn."
+It can be a tool call, a subagent's report or the text of a long prompt.
+Everywhere else, and on the line with the time of a prompt, open or close
+the turn."
   (interactive)
   (let ((at-end (eobp)))
     (claude-reader--toggle-at (point))
-    ;; Go on following new messages.
+    ;; Keep point at the end, to follow new messages.
     (when at-end
       (goto-char (point-max))
       (recenter -1))))
 
 (defun claude-reader-toggle-turns ()
-  "Close all turns, which leaves the prompts, or open all if none is open."
+  "Close all turns, to show only the prompts, or open all if none is open."
   (interactive)
   (let* ((turns (mapcar #'claude-reader--prompt-turn claude-reader--prompts))
          (open (seq-remove (lambda (turn) (overlay-get turn 'invisible)) turns)))
@@ -1517,13 +1574,14 @@ line with a prompt's time and everywhere else, the turn."
         (claude-reader--close-folds open)
       (dolist (turn turns)
         (claude-reader--set-fold turn nil))
-      ;; Read on from the prompt at point.
+      ;; Show the prompt at point at the top, to read the turn from there.
       (recenter (if (eobp) -1 0)))))
 
 ;;; Images
 
 (defun claude-reader--insert-images (images labels)
-  "Insert IMAGES, base64 data, each on its own line shown in place of LABELS."
+  "Insert IMAGES, a list of base64 data, each on its own line.
+The text of each image is its label in LABELS, or \"Image\"."
   (seq-do-indexed
    (lambda (data i)
      (let ((label (or (nth i labels) "Image"))
@@ -1535,7 +1593,7 @@ line with a prompt's time and everywhere else, the turn."
            (claude-reader--insert-button
             label #'claude-reader--toggle-image
             "Fit this image to the window, or restore its size"
-            ;; TAB from a link would get stuck here.
+            ;; Skip this button, as in `claude-reader--insert-fold-button'.
             'skip t
             'display image
             'face 'claude-reader-image
@@ -1547,26 +1605,28 @@ line with a prompt's time and everywhere else, the turn."
 
 (defun claude-reader--toggle-image (button)
   "Fit BUTTON's image to the window, or restore its size.
-Its top edge stays where it is, or goes to the window's top if it is above."
+If the top edge of the image is in the window, keep the edge in place.
+Otherwise, show the edge at the top of the window."
   (let* ((start (overlay-start button))
          (at-top (eql (cdr (posn-x-y (posn-at-point start))) 0))
          (image (overlay-get button 'display))
          (fitted (image-property image :width)))
-    ;; With :width, the image can also grow; it has precedence over :max-width.
-    ;; Leave room for the box.
+    ;; Set :width, not :max-width, so that a small image also grows.  Emacs
+    ;; ignores :max-width if :width is set.  Subtract 2 pixels for the box.
     (setf (image-property image :width)
           (unless fitted (- (window-body-width nil t) 2))
           (image-property image :max-height)
           (if fitted
               claude-reader-image-max-height
             (- (window-body-height nil t) 2)))
-    ;; Redisplay would scroll to a point that the image pushed out.
+    ;; Move point to the image.  The resized image can push point out of the
+    ;; window, and redisplay would then scroll to point.
     (goto-char start)
     (if at-top
         (progn (set-window-start nil start)
                (set-window-vscroll nil 0 t))
-      ;; It would also scroll to an image whose bottom is out of the window,
-      ;; except in a window scrolled by pixels.
+      ;; Scroll the window by at least a pixel.  Otherwise, redisplay would
+      ;; scroll to show the bottom of an image that does not fit.
       (set-window-vscroll nil (max 1 (window-vscroll nil t)) t))))
 
 ;;; Inserting parts
