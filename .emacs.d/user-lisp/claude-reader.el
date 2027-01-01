@@ -1572,34 +1572,37 @@ Its top edge stays where it is, or goes to the window's top if it is above."
 ;;; Inserting parts
 
 (defun claude-reader--delete-text (start end)
-  "Delete the text from START to END, and the overlays that start in it."
-  ;; Not `remove-overlays', which would split a turn's fold.
+  "Delete the text from START to END, and the overlays that start in the text."
+  ;; Do not use `remove-overlays', which would split the fold of a turn.
   (dolist (ov (overlays-in start end))
     (when (<= start (overlay-start ov))
       (delete-overlay ov)))
   (delete-region start end))
 
 (defun claude-reader--truncate (start)
-  "Delete the text from START to the end of the buffer, and its overlays."
+  "Delete the text from START to the end of the buffer, and the overlays there."
   (claude-reader--delete-text start (point-max)))
 
 (defun claude-reader--insert-prompt (text images time uuid)
-  "Insert the user's prompt TEXT, and IMAGES in place of its [Image #N] labels.
-Labels left in TEXT would be Markdown links without a target.  TIME, the
-ISO 8601 time it was sent, is shown dimmed above the prompt, as a
-paragraph of its own: a first line of `---' would make it a heading.
-UUID is the transcript entry's.  Record the prompt in
+  "Insert the user's prompt TEXT, and IMAGES below it.
+The [Image #N] labels are left out of TEXT.
+TIME is when the prompt was sent, in ISO 8601, and is shown dimmed above
+the prompt.  UUID is that of the transcript entry.  Record the prompt in
 `claude-reader--prompts'."
   (let* ((labels nil)
          (beg (point))
          (time (and time (date-to-time time)))
-         ;; The mark Claude Code's TUI puts before the user's messages.
+         ;; Claude Code's TUI also puts this mark before the user's messages.
          (heading (concat "❯" (and time (format-time-string " %F %H:%M" time))))
          (button (claude-reader--insert-fold-button heading)))
-    ;; Hide this newline, not the next: in Emacs 31, C-p and scrolling up
-    ;; stop at a rule that follows a hidden newline.
+    ;; Put an empty line after the time.  Otherwise, a prompt that starts with
+    ;; `---' would make the time a heading.  Hide the first newline, not the
+    ;; second.  In Emacs 31, C-p and scrolling up stop at a Markdown rule that
+    ;; follows a hidden newline.
     (insert (propertize "\n" 'claude-reader-invisible t) "\n")
     (overlay-put (make-overlay beg (point)) 'face 'claude-reader-done)
+    ;; Remove the labels from the text, where they would be Markdown links
+    ;; without a target.
     (setq text (string-trim
                 (replace-regexp-in-string
                  "\\[\\(Image #[0-9]+\\)\\]"
@@ -1617,17 +1620,18 @@ UUID is the transcript entry's.  Record the prompt in
       (claude-reader--insert-images images labels)
       (overlay-put (make-overlay text-start (point)) 'face 'claude-reader-prompt)
       (put-text-property text-start (point) 'claude-reader-uuid uuid)
-      ;; TAB works on the images too.
+      ;; Make TAB on the images toggle the fold of a long prompt too.
       (when fold
         (claude-reader--set-fold-part fold beg))
-      ;; Start the fold at the prompt's last newline, so that it is never
-      ;; empty.  `claude-reader--truncate' would delete an empty one along with
-      ;; the text after it.
+      ;; Start the fold of the turn at the last newline of the prompt, so that
+      ;; the fold is never empty.  `claude-reader--truncate' would delete an
+      ;; empty fold together with the text after the prompt.
       (let ((turn (claude-reader--make-fold (1- (point)) (point) button
                                             (concat heading " …")
                                             (cons 'turn uuid) t)))
         ;; Make TAB on the line with the time toggle the turn, not the long
-        ;; prompt.  This overlay is inside the prompt's, and the inner one wins.
+        ;; prompt.  The overlay for the turn is inside the one for the long
+        ;; prompt, and the inner overlay has precedence.
         (claude-reader--set-fold-part turn beg text-start)
         (push (list (copy-marker beg)
                     (truncate-string-to-width
@@ -1642,15 +1646,16 @@ UUID is the transcript entry's.  Record the prompt in
 (defun claude-reader--end-plain-line (beg)
   (put-text-property beg (point) 'claude-reader-plain t)
   (insert "\n")
-  ;; The tool call on the line above opens at BEG, outside the overlay.
+  ;; With front-advance, the overlay does not cover text inserted at BEG.  A
+  ;; tool call on the line above inserts its input and output there.
   (overlay-put (make-overlay beg (point) nil t) 'face 'claude-reader-tool))
 
 (defun claude-reader--mark-opened (beg end)
-  "Set the text from BEG to END apart from Claude's own."
+  "Set the opened text from BEG to END apart from Claude's own text."
   (let ((ov (make-overlay beg end)))
     (overlay-put ov 'claude-reader-opened t)
     (overlay-put ov 'face 'claude-reader-opened)
-    ;; Above the code blocks, and below the region.
+    ;; Show the background above that of code blocks, and below the region.
     (overlay-put ov 'priority -1)))
 
 (defun claude-reader--tool-summary (block)
@@ -1670,7 +1675,7 @@ UUID is the transcript entry's.  Record the prompt in
   "Insert the line of the tool_use BLOCK, a button that opens the call."
   (let* ((beg (point))
          (summary (claude-reader--tool-summary block))
-         ;; A URL is a link of its own.
+         ;; End the button before a URL, which becomes a link.
          (url (string-match-p "https?://" summary)))
     (insert "- ")
     (claude-reader--insert-fold-button (substring summary 0 url))
@@ -1703,11 +1708,12 @@ UUID is the transcript entry's.  Record the prompt in
             (car (claude-reader--read-entries claude-reader--transcript 0 nil))))
 
 (defun claude-reader--insert-call (block)
-  "Insert the input of the tool_use BLOCK, and its output if there is one yet."
-  ;; Read the result first: an error must not leave the input behind.
+  "Insert the input of the tool_use BLOCK, and the output if it exists already."
+  ;; Read the result before inserting the input.  If reading signals an error,
+  ;; nothing is then inserted.
   (let* ((result (claude-reader--tool-result (alist-get 'id block)))
          (content (alist-get 'content result))
-         ;; Without false, null and empty values, which are all parsed as nil.
+         ;; Leave out false, null and empty values, which are all parsed as nil.
          (input (seq-filter #'cdr (alist-get 'input block))))
     (when input
       (claude-reader--insert-verbatim
@@ -1729,7 +1735,7 @@ UUID is the transcript entry's.  Record the prompt in
 
 (defun claude-reader--toggle-call (call)
   "Insert the input and output below the line of the overlay CALL, or delete them.
-CALL covers them while they are shown."
+While the input and output are shown, CALL also covers them."
   (let* ((inhibit-read-only t)
          (beg (overlay-start call))
          (end (overlay-end call))
@@ -1753,14 +1759,15 @@ CALL covers them while they are shown."
         (push id claude-reader--toggled)))))
 
 (defun claude-reader--finished (id type)
-  "Return the line that says the subagent ID, of TYPE, finished."
+  "Return the line that says that the subagent ID, of TYPE, finished."
   (format "Agent \"%s\" finished"
           (or (claude-reader--agent-info id 'description) type)))
 
 (defun claude-reader--insert-report (part line report uuid)
   "Insert the rest of the event line that starts at PART, and REPORT below it.
-LINE is its text, a button that opens the report.  UUID is the transcript
-entry's."
+LINE is the text of the event.  REPORT is (AGENT-ID . REPLY).  If REPLY
+is not empty, the text is a button that opens REPLY.  UUID is that of the
+transcript entry."
   (pcase-let* ((`(,id . ,reply) report)
                (button (unless (string-empty-p reply)
                          (claude-reader--insert-fold-button line))))
@@ -1772,9 +1779,11 @@ entry's."
                                   "Show all messages of this subagent")
     (claude-reader--end-plain-line part)
     (when button
-      ;; The fold hides the line's newline too.
+      ;; Start the fold at the newline of the event line, to hide the newline
+      ;; too.
       (let ((start (1- (point))))
-        ;; An empty line, not shown, ends the line's paragraph.
+        ;; End the paragraph of the event line with an empty line, and hide
+        ;; the empty line.
         (insert (propertize "\n" 'claude-reader-invisible t))
         (let ((text (point))
               (default-directory (claude-reader--agent-directory id)))
@@ -1794,7 +1803,8 @@ entry's."
     (format-seconds (if (< s 3600) "%mm %z%ss" "%hh %mm") s)))
 
 (defun claude-reader--insert-end (kind time)
-  "Insert the line that ends, at TIME, a turn of KIND, done or interrupted."
+  "Insert the line for a turn that ended at TIME.
+KIND is `done' or `interrupted'."
   (let* ((beg (point))
          (end (if time (date-to-time time) (current-time)))
          (duration (and claude-reader--working claude-reader--work-start
@@ -1821,16 +1831,18 @@ entry's."
     (setq claude-reader--working nil)))
 
 (defun claude-reader--start-work (kind role time)
-  "Start work at TIME, or go on with the last, if a part starts a turn.
-KIND and ROLE are the part's.  Going on removes the line of the last end."
+  "If a part of KIND and ROLE starts a turn, start work at TIME.
+If the turn continues the last work, remove the line at the end of the last
+turn instead."
   (cond
    ((not (memq kind '(prompt event))))
    ((memq role '(command result)))
-   ;; What comes while Claude works joins that work.
+   ;; An event or a queued prompt that comes while Claude works belongs to the
+   ;; same work.
    ((and claude-reader--working (or (eq kind 'event) (eq role 'queued))))
-   ;; A turn that an event starts, as a subagent's report, goes on with the
-   ;; work: the last turn's end was only a pause.  Remove its line, with the
-   ;; newline before it, and time the work from its prompt still.
+   ;; A turn that starts with an event, such as a subagent's report, continues
+   ;; the last work.  Keep the start time of the work, so that the duration is
+   ;; counted from the prompt.
    ((and (eq kind 'event) (eq claude-reader--last-kind 'done))
     (goto-char (point-max))
     (claude-reader--truncate
@@ -1847,13 +1859,16 @@ KIND and ROLE are the part's.  Going on removes the line of the last end."
 (cl-defun claude-reader--insert-part (uuid kind &key text images time role report
                                          block name)
   "Insert a part of KIND, of the transcript entry UUID, at the end of the buffer.
-The rest is as `claude-reader--entry-parts' says."
+The other arguments are described in `claude-reader--entry-parts'."
   (claude-reader--start-work kind role time)
   (goto-char (point-max))
-  ;; Consecutive tool lines form one list; any other part is its own block.
+  ;; Insert an empty line before the part, to end any Markdown block of the last
+  ;; part, even an HTML block such as <div>.  Consecutive tool calls have no
+  ;; empty line between them, to form one list.
   (cond ((bobp))
         ((eq kind 'prompt)
-         ;; Only an empty line ends an HTML block such as <div>.
+         ;; Insert two empty lines.  The top edge of the second one is displayed
+         ;; as the rule above the prompt.
          (let ((end (point)))
            (insert "\n\n")
            (when-let* ((turn (claude-reader--prompt-turn (car claude-reader--prompts))))
@@ -1880,8 +1895,8 @@ The rest is as `claude-reader--entry-parts' says."
 
 (defun claude-reader--insert-entries (entries)
   "Insert the parts of transcript ENTRIES.
-Skip an entry that signals an error, removing what it inserted: the
-next read starts after it."
+If an entry signals an error, remove what was inserted for the entry, and
+skip it.  The next read starts after the entry."
   (dolist (entry entries)
     (let ((end (point-max)))
       (condition-case err
@@ -1892,7 +1907,8 @@ next read starts after it."
             (pcase-let ((`(,read . ,total) (claude-reader--entry-context entry)))
               (when read
                 (setq claude-reader--context total)
-                ;; The first reply read little more than the system prompt.
+                ;; For the first work, count from what the first reply read,
+                ;; which is little more than the system prompt.
                 (when (zerop claude-reader--work-context)
                   (setq claude-reader--work-context read))))
             (dolist (part (claude-reader--entry-parts entry))
@@ -1905,23 +1921,26 @@ next read starts after it."
 ;;; Table of contents
 
 (defun claude-reader--header-line ()
-  "Return the header line: the prompt at the top of the window, of how many.
-While the prompt's start is above the window, also show the prompt, dimmed
-and marked with an arrow, so it does not pass for the prompt itself."
+  "Return the header line.
+It shows the number of the prompt at the top of the window, the number of
+prompts, and the rate limits.  If the start of the prompt is above the
+window, it also shows the prompt's text, with an arrow and dimmed, to look
+different from a prompt in the buffer."
   (let* ((top (window-start))
          (above (seq-drop-while (lambda (prompt) (> (car prompt) top))
                                 claude-reader--prompts))
          (count (format " %s/%d" (if above (length above) "-")
                         (length claude-reader--prompts)))
          (limits (or claude-reader--limits ""))
-         ;; The header line spans the margins too.
+         ;; Add the margins, which the header line also covers.
          (room (- (+ (window-width) (or (car (window-margins)) 0)
                      (or (cdr (window-margins)) 0))
                   (string-width count) (string-width limits) 2))
          (dim (lambda (text)
-                ;; %-escaped: the header line reads % as a mode line construct.
+                ;; Double each %, because a single % starts a mode line
+                ;; construct in the header line.
                 (let ((text (replace-regexp-in-string
-                             ;; Each % keeps its face on both.
+                             ;; Copy the face of % to the added one.
                              "%" (lambda (sign) (concat sign sign)) text t t)))
                   (add-face-text-property 0 (length text) 'shadow t text)
                   text))))
@@ -1933,7 +1952,8 @@ and marked with an arrow, so it does not pass for the prompt itself."
                      nil nil "…")))
      (unless (string-empty-p limits)
        (concat (propertize " " 'display
-                           ;; A column is left after them, as before the count.
+                           ;; Leave a column free after the limits, like the one
+                           ;; before the count.
                            `(space :align-to
                                    (- (+ right right-fringe right-margin)
                                       ,(1+ (string-width limits)))))
@@ -1951,8 +1971,8 @@ and marked with an arrow, so it does not pass for the prompt itself."
 
 (defun claude-reader-next-prompt (&optional n)
   "Move to the start of the Nth next prompt; with negative N, a previous one.
-Past the last prompt, move to the end, where the window follows new
-messages again."
+If there is no Nth next prompt, move to the end of the buffer, where the window
+follows new messages."
   (interactive "p")
   (setq n (or n 1))
   (let* ((starts (mapcar #'car claude-reader--prompts))
@@ -1976,8 +1996,8 @@ messages again."
 ;;; Model and usage
 
 (defun claude-reader--bar (percent face)
-  "Return a space that shows as a bar filled to PERCENT, in FACE's color.
-FACE nil means `shadow'."
+  "Return a space displayed as a bar that is filled to PERCENT.
+The bar has the color of FACE, or of `shadow' if FACE is nil."
   (let* ((width (* 5 (frame-char-width)))
          (height (round (frame-char-height) 1.6))
          (color (or (face-foreground (or face 'shadow) nil t) "gray"))
@@ -1990,13 +2010,14 @@ FACE nil means `shadow'."
 
 (defun claude-reader--usage-face (percent)
   "Return the face for a usage of PERCENT, or nil for a low one.
-The levels are those of `ramp' in the status line command."
+The levels are the same as in `ramp' of statusline-command.sh."
   (cond ((>= percent 80) 'claude-reader-usage-very-high)
         ((>= percent 50) 'claude-reader-usage-high)))
 
 (defun claude-reader--format-mode-line (model context)
-  "Return the mode line's text of MODEL and the CONTEXT usage in percent.
-Either can be nil.  The usage has a bar where Emacs can show SVG images."
+  "Return the text of the mode line for MODEL and CONTEXT.
+CONTEXT is the context usage in percent.  Either can be nil.
+The usage has a bar where Emacs can show SVG images."
   (concat
    (when model (concat "  " model))
    (when context
@@ -2008,8 +2029,9 @@ Either can be nil.  The usage has a bar where Emacs can show SVG images."
 
 (defun claude-reader--weekly-budget (resets-at now)
   "Return the percentage of the 7d limit to use up to the end of today.
-RESETS-AT and NOW are in seconds.  This is `weekly_budget' in the status line
-command: 20% for each weekday, and a weekend day has Monday's budget."
+RESETS-AT and NOW are in seconds.  Each weekday adds 20%, and a weekend day
+has the budget of Monday.  A day starts at the time of the reset.
+`weekly_budget' in statusline-command.sh does the same calculation."
   (let ((weekday (decoded-time-weekday (decode-time resets-at)))
         (today (+ 7 (floor (- now resets-at) 86400))))
     (cl-loop for day below 7
@@ -2019,9 +2041,10 @@ command: 20% for each weekday, and a weekend day has Monday's budget."
 
 (defun claude-reader--format-limit (limit format-left &optional budget)
   "Return the header line's text of a rate LIMIT, or nil.
-LIMIT is an alist of the percentage used and resets_at, either of which can
-be nil.  FORMAT-LEFT formats the seconds until the reset.  BUDGET is today's.
-A limit that was reset since it was saved is left out, as out of date."
+LIMIT is an alist with used, a percentage, and resets_at, which can be nil.
+FORMAT-LEFT formats the seconds until the reset.  BUDGET is the percentage
+to use up to the end of today, or nil.  Return nil if the percentage is
+unknown, or out of date because LIMIT was reset after it was saved."
   (let-alist limit
     (let ((left (and .resets_at (- .resets_at (floor (float-time))))))
       (when (and .used (> (or left 1) 0))
@@ -2029,7 +2052,7 @@ A limit that was reset since it was saved is left out, as out of date."
          (concat (format "%d%%" .used)
                  (when budget (format "/%d%%" budget))
                  (when left (format " (%s)" (funcall format-left left))))
-         ;; With a budget, how much of today's 20% is used.
+         ;; With BUDGET, choose the face by how much of today's 20% is used.
          'face (claude-reader--usage-face
                 (if budget (* 5 (+ .used (- budget) 20)) .used)))))))
 
@@ -2046,7 +2069,7 @@ A limit that was reset since it was saved is left out, as out of date."
    "  "))
 
 (defun claude-reader--update-status ()
-  "Take the model and the usage that the emacs-claude-reader mod saved."
+  "Show the model and the usage that the emacs-claude-reader mod saved."
   (when-let* ((id claude-reader--session-id))
     (let-alist (claude-reader--read-json
                 (expand-file-name (concat id ".json")
@@ -2063,10 +2086,11 @@ A limit that was reset since it was saved is left out, as out of date."
 
 ;;; Program status
 
-;; Claude Code reports its status to the terminal, as working or waiting
-;; for a permission, and ghostel keeps it in `ghostel-program-status' and
-;; shows it in the terminal's mode line.  A reader shows the same in its
-;; own, by the same function, spinner included.
+;; Claude Code reports its status to the terminal, such as working or waiting
+;; for a permission.  Ghostel keeps the status in `ghostel-program-status', and
+;; shows the status in the terminal's mode line.  A reader calls
+;; `ghostel-status-mode-line' too, to show the same status and spinner in the
+;; reader's mode line.
 
 (defun claude-reader--show-status ()
   "Show the program status of this reader's terminal in the mode line."
@@ -2082,7 +2106,8 @@ A limit that was reset since it was saved is left out, as out of date."
     (with-current-buffer reader
       (claude-reader--show-status))))
 
-;; Not before: the hook's default would be lost.
+;; Add the function only after ghostel-status has set the default value of the
+;; hook.  Otherwise the default value would be lost.
 (with-eval-after-load 'ghostel-status
   (add-hook 'ghostel-program-status-functions #'claude-reader--status-changed))
 
@@ -2092,12 +2117,12 @@ A limit that was reset since it was saved is left out, as out of date."
   (format "*Claude reader: %s*" title))
 
 (defun claude-reader--terminal-title (terminal)
-  "Return TITLE of TERMINAL's buffer name, \"*ghostel: TITLE*\"."
+  "Return TITLE from the buffer name of TERMINAL, \"*ghostel: TITLE*\"."
   (string-trim (buffer-name terminal)
                "\\*\\(?:ghostel: \\)?" "\\*\\(?:<[0-9]+>\\)?"))
 
 (defun claude-reader--update-title (entries)
-  "Name the reader by the title that transcript ENTRIES give, if it is new."
+  "Rename the reader if the transcript ENTRIES have a new title."
   (let ((title (seq-reduce #'claude-reader--newer-title entries
                            claude-reader--title)))
     (unless (equal title claude-reader--title)
@@ -2105,13 +2130,14 @@ A limit that was reset since it was saved is left out, as out of date."
       (rename-buffer (claude-reader--buffer-name (cdr title)) t))))
 
 (defun claude-reader--reset (transcript)
-  "Show TRANSCRIPT from its start."
+  "Empty the reader, and set it up to read TRANSCRIPT from the start."
   (let ((inhibit-read-only t))
     (claude-reader--truncate (point-min)))
-  ;; Parse the empty buffer: until then, each insertion visits every node of
-  ;; the old tree, all of them empty now.
+  ;; Parse the empty buffer, to replace the tree of the deleted text.  Otherwise
+  ;; each insertion would visit every node of that tree.
   (treesit-parser-root-node treesit-primary-parser)
-  ;; The inline parsers of the deleted text stay, and slow every later edit.
+  ;; Delete the inline parsers of the deleted text.  Emacs keeps such parsers,
+  ;; and they make every later edit slower.
   (dolist (parser (treesit-parser-list nil nil t))
     (unless (eq parser treesit-primary-parser)
       (treesit-parser-delete parser)))
@@ -2131,24 +2157,24 @@ A limit that was reset since it was saved is left out, as out of date."
           (claude-reader--agent-directory claude-reader--agent-id))))
 
 (defun claude-reader--scroll-to-end (window)
-  "If point is at the end but not visible in WINDOW, show it at the bottom.
-Redisplay can show it at the top instead, above an empty window, when
-tall images precede it."
+  "If point is at the end of the buffer, show the end at the bottom of WINDOW.
+Do nothing if point is already visible.  If tall images come before the
+end, redisplay alone can show the end at the top of an empty window."
   (with-selected-window window
     (when (and (eobp) (not (pos-visible-in-window-p)))
       (recenter -1))))
 
 (defun claude-reader--call-keeping-windows (function)
-  "Call FUNCTION, which changes the text, and keep the windows where they are.
-Those whose point is at the end show the new end."
+  "Call FUNCTION, which changes the text, and keep the positions of the windows.
+A window whose point is at the end of the buffer shows the new end."
   (let ((windows (mapcar (lambda (win)
                            (list win (window-start win) (window-point win)
                                  (= (window-point win) (point-max))))
                          (get-buffer-window-list nil nil t))))
     (funcall function)
     (pcase-dolist (`(,win ,start ,point ,following) windows)
-      ;; After a rewind, the text can end before the old point.  Then leave
-      ;; the start alone, and show the end.
+      ;; After a rewind, the text can end before the old point.  Then do not
+      ;; restore the start of the window, and show the end.
       (when (<= point (point-max))
         (set-window-start win start t))
       (set-window-point win (if following (point-max) (min point (point-max))))
@@ -2156,8 +2182,8 @@ Those whose point is at the end show the new end."
 
 (defun claude-reader--append-new (size)
   "Append the transcript lines written since the last read, up to byte SIZE.
-When they start a branch, show the transcript again from its start,
-without the branches left."
+If a new line starts a branch, show the whole transcript again, without the
+branches that the user discarded."
   (pcase-let ((`(,entries . ,offset)
                (claude-reader--read-entries claude-reader--transcript
                                             claude-reader--offset size)))
@@ -2188,11 +2214,11 @@ without the branches left."
 
 (defun claude-reader--current-transcript ()
   "Return the transcript to show, or nil for a session that has none yet.
-It is the one of the terminal's current session, or the one already shown
-when that session is unknown.  Look for it only when the session has
-changed.  Also record the session's id, and make its working directory
-`default-directory', which relative file names in its messages are
-relative to."
+The transcript is that of the terminal's current session.  If that session
+is unknown, return the transcript already shown.  Look for the file only
+when the session has changed.  Also record the id of the session, and set
+`default-directory' to the session's working directory, to which the file
+names in the messages are relative."
   (if-let* ((file (claude-reader--session-file claude-reader--terminal))
             (json (claude-reader--read-json file))
             (id (alist-get 'sessionId json)))
@@ -2204,17 +2230,18 @@ relative to."
         (if (and claude-reader--transcript
                  (equal id (file-name-base claude-reader--transcript)))
             claude-reader--transcript
-          ;; Claude Code creates it with the first message, after the session
-          ;; file.
+          ;; The transcript may not exist yet.  Claude Code creates the
+          ;; session file first, and the transcript with the first message.
           (claude-reader--find-transcript id)))
     claude-reader--transcript))
 
 (defun claude-reader--update (&optional again)
-  "Follow the terminal's session and append new transcript lines.
+  "Show the terminal's current session, and append new transcript lines.
 If AGAIN is non-nil, read the whole transcript again."
   (let ((transcript (claude-reader--current-transcript)))
     (unless (equal transcript claude-reader--transcript)
-      ;; At the first transcript, keep the name that `claude-reader-btw' gave.
+      ;; Do not rename a reader that had no transcript yet, to keep the name
+      ;; that `claude-reader-btw' gave to the reader.
       (when claude-reader--transcript
         (rename-buffer (claude-reader--buffer-name
                         (claude-reader--terminal-title claude-reader--terminal))
@@ -2224,7 +2251,8 @@ If AGAIN is non-nil, read the whole transcript again."
   (when-let* ((transcript claude-reader--transcript)
               (size (file-attribute-size (file-attributes transcript))))
     (let ((again (or again
-                     ;; A file shorter than what was read was rewritten.
+                     ;; If the file is shorter than the part already read, the
+                     ;; file was rewritten.
                      (< size claude-reader--offset))))
       (when (or again (> size claude-reader--offset))
         (claude-reader--call-keeping-windows
@@ -2234,7 +2262,8 @@ If AGAIN is non-nil, read the whole transcript again."
            (claude-reader--append-new size)))))))
 
 (defun claude-reader--tick ()
-  "Update the reader buffers that are shown, and stop when none is left."
+  "Update the readers shown in a window.
+Stop the timer if no reader exists."
   (let ((readers (claude-reader--buffers)))
     (if (null readers)
         (progn (cancel-timer claude-reader--timer)
@@ -2258,7 +2287,7 @@ If AGAIN is non-nil, read the whole transcript again."
             (claude-reader--buffers)))
 
 (defun claude-reader--past-reader (transcript)
-  "Return the reader of the file TRANSCRIPT that has no live terminal, or nil."
+  "Return a reader without a live terminal for the file TRANSCRIPT, or nil."
   (seq-find (lambda (buf)
               (with-current-buffer buf
                 (and (equal transcript claude-reader--transcript)
@@ -2271,10 +2300,11 @@ If AGAIN is non-nil, read the whole transcript again."
   terminal)
 
 (defun claude-reader--new-reader (title terminal)
-  "Return a new reader buffer, named by TITLE, of the ghostel buffer TERMINAL."
+  "Return a new reader for the ghostel buffer TERMINAL, named after TITLE."
   (with-current-buffer (generate-new-buffer (claude-reader--buffer-name title))
     (claude-reader-mode)
-    ;; After the mode: `kill-all-local-variables' would clear it.
+    ;; Attach the terminal after turning on the mode, which clears local
+    ;; variables.
     (claude-reader--attach terminal)
     (current-buffer)))
 
@@ -2293,8 +2323,10 @@ If AGAIN is non-nil, read the whole transcript again."
            (claude-reader--terminal-title terminal) terminal)))))
 
 (defun claude-reader--transcript-buffer (transcript directory)
-  "Return a new reader buffer, without a terminal, of the file TRANSCRIPT."
-  ;; Its title comes with the entries, if it has one.
+  "Return a new reader buffer, without a terminal, for the file TRANSCRIPT.
+The `default-directory' is DIRECTORY, or the home directory if DIRECTORY
+does not exist."
+  ;; The reader is renamed when its entries are read, if they have a title.
   (with-current-buffer (generate-new-buffer (claude-reader--buffer-name "(untitled)"))
     (claude-reader-mode)
     (setq default-directory (if (file-directory-p directory)
@@ -2310,7 +2342,8 @@ If AGAIN is non-nil, read the whole transcript again."
   ;; start of the conversation, which would take extra time.
   (goto-char (point-max))
   (recenter -1)
-  ;; Fit the tables in the window now: doing it later can move point.
+  ;; Call `redisplay' to fit the tables to the window now.  If the tables were
+  ;; fitted after this command, point could move.
   (redisplay)
   ;; Put the last line at the bottom of the window again.  `redisplay' has
   ;; fitted the tables to the window, which can change their heights and leave
@@ -2326,8 +2359,8 @@ If AGAIN is non-nil, read the whole transcript again."
   (let ((terminal (claude-reader--session-terminal (file-name-base transcript))))
     (claude-reader--show
      (cond (terminal (claude-reader--buffer-for terminal))
-           ;; Not a reader with a live terminal: it follows the terminal to
-           ;; its next session.
+           ;; Do not use a reader with a live terminal, because such a reader
+           ;; changes to the terminal's next session.
            ((claude-reader--past-reader transcript))
            (t (claude-reader--transcript-buffer transcript directory))))))
 
@@ -2335,7 +2368,9 @@ If AGAIN is non-nil, read the whole transcript again."
   (seq-every-p (lambda (word) (isearch-no-upper-case-p word nil)) words))
 
 (defun claude-reader-goto-message (uuid words)
-  "Move to the first of WORDS in the message UUID, or else to its start.
+  "Move to where any of WORDS first appears in the message UUID.
+If none does, move to the start of the message.  Open the fold that hides
+the place.
 Return nil if the reader does not show the message."
   (when-let* ((match (save-excursion
                        (goto-char (point-min))
@@ -2357,8 +2392,8 @@ Return nil if the reader does not show the message."
 ;;;###autoload
 (defun claude-reader-toggle ()
   "Show the Claude Code messages of this ghostel terminal in its window.
-\\<claude-reader-mode-map>\\[quit-window] in the reader gives the window back to the terminal.
-In a reader buffer, quit it."
+\\<claude-reader-mode-map>\\[quit-window] in the reader shows the terminal again.
+In a reader, quit the reader."
   (interactive)
   (if (derived-mode-p 'claude-reader-mode)
       (quit-window)
@@ -2372,7 +2407,9 @@ In a reader buffer, quit it."
   (claude-reader--update t))
 
 (defun claude-reader--find-terminal ()
-  "Return this reader's terminal, or else the one where its session runs, or nil."
+  "Return this reader's terminal, or nil.
+If the reader has no live terminal, look for a terminal that runs the same
+session, and attach that terminal to this reader if the terminal has none."
   (when claude-reader--agent-id
     (user-error "This is a subagent's conversation"))
   (if (buffer-live-p claude-reader--terminal)
@@ -2396,7 +2433,8 @@ In a reader buffer, quit it."
 
 (defun claude-reader--resume ()
   (let ((id (claude-reader--shown-session-id)))
-    ;; Two processes would both write to the transcript.
+    ;; Do not run the session twice, because both processes would write to the
+    ;; transcript.
     (when-let* ((pid (claude-reader--session-pid id)))
       (user-error "This session already runs elsewhere, in process %d" pid))
     (let ((terminal (ghostel t)))
@@ -2406,12 +2444,12 @@ In a reader buffer, quit it."
 
 (defun claude-reader-show-terminal ()
   "Show this reader's terminal in a window below the selected one, and select it.
-Resume the session in a new terminal if it runs in none.  The window has
-`claude-reader-terminal-height' rows, and \\[delete-window] there leaves the
-reader alone again."
+If the session runs in no terminal, resume the session in a new one.  The
+window has `claude-reader-terminal-height' rows, and \\[delete-window] in the
+window closes it again."
   (interactive)
   (let ((action `((display-buffer-reuse-window display-buffer-below-selected)
-                  ;; And the mode line.
+                  ;; Add a row for the mode line.
                   (window-height . ,(1+ claude-reader-terminal-height)))))
     (pop-to-buffer (or (claude-reader--find-terminal)
                        (claude-reader--attach
@@ -2424,20 +2462,21 @@ reader alone again."
 
 (defun claude-reader--btw-command (id name question)
   (mapconcat #'shell-quote-argument
-             ;; No option that changes the permissions or the tools: the fork's
-             ;; tool descriptions would differ from the session's, and it
-             ;; could not use the session's prompt cache.
+             ;; Add no option that changes the permissions or the tools.  Such
+             ;; an option would change the tool descriptions of the fork, and
+             ;; the fork could not use the prompt cache of the session.
              (list "claude" "--resume" id "--fork-session"
                    "--name" name
-                   ;; The space keeps "doctor" from running `claude doctor'.
+                   ;; Add a space, so that the question "doctor" does not run
+                   ;; `claude doctor'.
                    "--" (concat question " "))
              " "))
 
 (defun claude-reader-btw (question)
-  "Ask QUESTION about this session in a fork of it, in a reader on the right.
-The fork has the permissions of a new session, so it can change files,
-even while the session itself works.  Its terminal is under the reader,
-as with `claude-reader-toggle': \\<claude-reader-mode-map>\\[quit-window] shows it."
+  "Ask QUESTION in a fork of this session, shown in a reader on the right.
+The fork has the same permissions as any new session.  It can change files,
+even while this session is working.
+\\<claude-reader-mode-map>\\[quit-window] in the new reader shows the terminal of the fork."
   (interactive (list (read-string "btw: " nil nil nil t)) claude-reader-mode)
   (when claude-reader--agent-id
     (user-error "This is a subagent's conversation"))
@@ -2448,21 +2487,24 @@ as with `claude-reader-toggle': \\<claude-reader-mode-map>\\[quit-window] shows 
                                 60 nil nil "…")))
          (command (claude-reader--btw-command (claude-reader--shown-session-id)
                                               name question))
-         ;; It gets this reader's directory, the session's, and its reader
-         ;; gets it from there.
+         ;; The new buffer gets the `default-directory' of this reader, which is
+         ;; the directory of the session.  The new reader gets the
+         ;; same directory from the buffer.
          (terminal (generate-new-buffer "*ghostel btw*")))
-    ;; An interactive shell, for the PATH that Emacs may lack.  Typed in a
-    ;; terminal instead, a long question could be cut.  The terminal closes
-    ;; when the shell exits, so after an error, wait for RET.
-    ;; Shown first, for its size, and for `quit-window' in the reader to
-    ;; give the window back to it.
+    ;; Show the terminal before running the command, so that the terminal has
+    ;; the size of the window, and `quit-window' in the reader shows the
+    ;; terminal again.
     (pop-to-buffer terminal '(display-buffer-in-direction (direction . right)))
+    ;; Run the command in an interactive shell, because Emacs may not have the
+    ;; PATH of the shell.  Do not type the command into a terminal, because a long
+    ;; question could be cut.  After an error, wait for RET, because the
+    ;; terminal closes when the shell exits.
     (ghostel-exec terminal shell-file-name
                   (list "-ic" (concat command " || read -r _")))
     (claude-reader--show (claude-reader--new-reader name terminal))))
 
 (defun claude-reader--show-agent (id)
-  "Show the transcript of the subagent ID in a reader of its own."
+  "Show the transcript of the subagent ID in a separate reader."
   (let ((file (claude-reader--agent-file id ".jsonl"))
         (title (or (claude-reader--agent-info id 'description) id))
         (session-directory (or claude-reader--session-directory default-directory)))
@@ -2478,7 +2520,8 @@ as with `claude-reader-toggle': \\<claude-reader-mode-map>\\[quit-window] shows 
             claude-reader--session-directory session-directory)
       (claude-reader--reset file)
       (claude-reader--update)
-      ;; Unlike a session's, it is read from its start.
+      ;; Move to the start, where the user begins to read a subagent's
+      ;; conversation.
       (goto-char (point-min)))))
 
 (defun claude-reader-open-agent ()
