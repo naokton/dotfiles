@@ -242,7 +242,9 @@ nil."
                                            made))))))
            ;; If it was interrupted, keep showing the previous preview.
            (when (or buffer (null session))
-             (funcall preview 'preview buffer))))
+             (funcall preview 'preview buffer))
+           (when-let* ((window (and buffer (get-buffer-window buffer))))
+             (claude-reader--scroll-to-end window))))
         ('return
          (funcall preview 'return nil)
          ;; Opening the chosen session reuses its preview.

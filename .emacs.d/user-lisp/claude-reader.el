@@ -2130,19 +2130,39 @@ A limit that was reset since it was saved is left out, as out of date."
     (setq default-directory
           (claude-reader--agent-directory claude-reader--agent-id))))
 
+(defun claude-reader--scroll-to-end (window)
+  "If point is at the end but not visible in WINDOW, show it at the bottom.
+Redisplay can show it at the top instead, above an empty window, when
+tall images precede it."
+  (with-selected-window window
+    (when (and (eobp) (not (pos-visible-in-window-p)))
+      (recenter -1))))
+
+(defun claude-reader--call-keeping-windows (function)
+  "Call FUNCTION, which changes the text, and keep the windows where they are.
+Those whose point is at the end show the new end."
+  (let ((windows (mapcar (lambda (win)
+                           (list win (window-start win) (window-point win)
+                                 (= (window-point win) (point-max))))
+                         (get-buffer-window-list nil nil t))))
+    (funcall function)
+    (pcase-dolist (`(,win ,start ,point ,following) windows)
+      ;; After a rewind, the text can end before the old point.  Then leave
+      ;; the start alone, and show the end.
+      (when (<= point (point-max))
+        (set-window-start win start t))
+      (set-window-point win (if following (point-max) (min point (point-max))))
+      (claude-reader--scroll-to-end win))))
+
 (defun claude-reader--append-new (size)
   "Append the transcript lines written since the last read, up to byte SIZE.
 When they start a branch, show the transcript again from its start,
-without the branches left, and keep the windows where they are."
+without the branches left."
   (pcase-let ((`(,entries . ,offset)
                (claude-reader--read-entries claude-reader--transcript
                                             claude-reader--offset size)))
     (when entries
-      (let ((windows (mapcar (lambda (win)
-                               (list win (window-start win) (window-point win)
-                                     (= (window-point win) (point-max))))
-                             (get-buffer-window-list nil nil t)))
-            (inhibit-read-only t))
+      (let ((inhibit-read-only t))
         (pcase-let ((`(,parents . ,last) (claude-reader--branch-parents
                                            entries claude-reader--last-uuid)))
           (when (and (> claude-reader--offset 0) (seq-some #'identity parents))
@@ -2156,13 +2176,7 @@ without the branches left, and keep the windows where they are."
           (when (zerop claude-reader--offset)
             (setq entries (claude-reader--current-entries entries parents))))
         (save-excursion
-          (claude-reader--insert-entries entries))
-        (pcase-dolist (`(,win ,start ,point ,following) windows)
-          (if following
-              (set-window-point win (point-max))
-            ;; The text before a branch is the same as before.
-            (set-window-start win (min start (point-max)) t)
-            (set-window-point win (min point (point-max)))))))
+          (claude-reader--insert-entries entries))))
     (setq claude-reader--offset offset)))
 
 (defun claude-reader--current-transcript ()
@@ -2188,8 +2202,9 @@ relative to."
           (claude-reader--find-transcript id)))
     claude-reader--transcript))
 
-(defun claude-reader--update ()
-  "Follow the terminal's session and append new transcript lines."
+(defun claude-reader--update (&optional again)
+  "Follow the terminal's session and append new transcript lines.
+If AGAIN is non-nil, read the whole transcript again."
   (let ((transcript (claude-reader--current-transcript)))
     (unless (equal transcript claude-reader--transcript)
       ;; At the first transcript, keep the name that `claude-reader-btw' gave.
@@ -2201,11 +2216,15 @@ relative to."
   (claude-reader--update-status)
   (when-let* ((transcript claude-reader--transcript)
               (size (file-attribute-size (file-attributes transcript))))
-    ;; A file shorter than what was read was rewritten: read it again.
-    (when (< size claude-reader--offset)
-      (claude-reader--reset transcript))
-    (when (> size claude-reader--offset)
-      (claude-reader--append-new size))))
+    (let ((again (or again
+                     ;; A file shorter than what was read was rewritten.
+                     (< size claude-reader--offset))))
+      (when (or again (> size claude-reader--offset))
+        (claude-reader--call-keeping-windows
+         (lambda ()
+           (when again
+             (claude-reader--reset transcript))
+           (claude-reader--append-new size)))))))
 
 (defun claude-reader--tick ()
   "Update the reader buffers that are shown, and stop when none is left."
@@ -2284,6 +2303,8 @@ relative to."
   (redisplay)
   ;; At the end, the window follows new messages.
   (goto-char (point-max))
+  ;; Not left to redisplay: see `claude-reader--scroll-to-end'.
+  (recenter -1)
   (unless claude-reader--timer
     (setq claude-reader--timer
           (run-with-timer claude-reader-interval claude-reader-interval
@@ -2335,10 +2356,9 @@ In a reader buffer, quit it."
     (claude-reader--show (claude-reader--buffer-for (current-buffer)))))
 
 (defun claude-reader-refresh ()
-  "Show the transcript again from its start."
+  "Read and show the transcript again, and keep the windows where they are."
   (interactive)
-  (claude-reader--reset claude-reader--transcript)
-  (claude-reader--update))
+  (claude-reader--update t))
 
 (defun claude-reader--find-terminal ()
   "Return this reader's terminal, or else the one where its session runs, or nil."

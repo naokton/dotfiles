@@ -1518,6 +1518,39 @@ META is what its .meta.json has, and ENTRIES its messages."
       (mapc #'claude-reader-test--add entries)
       (should (equal (claude-reader-test--text) whole)))))
 
+;;; Windows
+
+(ert-deftest claude-reader-test-refresh-keeps-windows ()
+  "Reading the transcript again leaves point and the windows where they are."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--reply "a1" "u1" (claude-reader-test--lines 100)))
+    (let ((other (split-window))
+          (start (claude-reader-test--find "line 40"))
+          (point (claude-reader-test--find "line 45")))
+      (set-window-start nil start)
+      (goto-char point)
+      (set-window-point other (point-max))
+      (execute-kbd-macro "g")
+      (should (= (window-start) start))
+      (should (= (point) point))
+      (should (= (window-point other) (point-max)))
+      ;; Claude Code rewrote the transcript, now shorter.
+      (write-region (concat (claude-reader-test--prompt "u1" nil "Go")
+                            (claude-reader-test--reply
+                             "a1" "u1" (claude-reader-test--lines 90)))
+                    nil claude-reader--transcript nil 'silent)
+      (claude-reader--update)
+      (should-not (claude-reader-test--shown-p "line 95"))
+      (should (= (window-start) start))
+      (should (= (point) point))
+      ;; What the window showed is gone.
+      (write-region (claude-reader-test--prompt "u1" nil "Go")
+                    nil claude-reader--transcript nil 'silent)
+      (claude-reader--update)
+      (should (eobp))
+      (should (< (window-start) (point-max))))))
+
 ;;; Times
 
 (ert-deftest claude-reader-test-dates ()
