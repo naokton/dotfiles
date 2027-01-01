@@ -281,6 +281,10 @@ Opened text has an overlay with the priority -1, so use a lower priority."
   ;; adds the background to the final prefix.
   (add-function :filter-return (local 'adaptive-fill-function)
                 #'claude-reader--fill-prefix '((depth . -100)))
+  (add-function :around (local 'region-extract-function)
+                #'claude-reader--extract-region)
+  (add-function :around (local 'redisplay-highlight-region-function)
+                #'claude-reader--highlight-region)
   ;; With depth 90, fit the tables after `center-margin-mode' sets the margins
   ;; in the same hook.  The width of the tables depends on the margins.
   (add-hook 'window-size-change-functions #'claude-reader--wrap-tables 90 t)
@@ -936,9 +940,11 @@ columns by `string-width', and ALIGNS are their alignments."
            (seq-map-indexed
             (lambda (width i)
               (prog1 (concat pipe
-                             (claude-reader--pad (or (nth n (nth i wrapped)) "")
-                                                 width (nth i chars)
-                                                 (nth i aligns) column))
+                             (propertize
+                              (claude-reader--pad (or (nth n (nth i wrapped)) "")
+                                                  width (nth i chars)
+                                                  (nth i aligns) column)
+                              'claude-reader-cell i))
                 (setq column (+ column width 3))))
             widths))
           pipe)))
@@ -1409,65 +1415,193 @@ nothing if the width has not changed."
   (when-let* ((window (get-buffer-window nil t)))
     (claude-reader--wrap-tables window)))
 
-;;; Quoting
+;;; Selecting and quoting
+
+;; A selection inside one cell of a table takes only the selected text.  Any
+;; other selection takes whole rows of the tables that it touches.  The region
+;; is highlighted accordingly, and the same text is copied and quoted.
+
+(defun claude-reader--selected-cell (beg end)
+  "Return the column of the table cell that BEG to END starts and ends in.
+Return nil if they are not in one cell."
+  (let ((cell (get-text-property beg 'claude-reader-cell)))
+    (and cell
+         (eql cell (get-text-property (1- end) 'claude-reader-cell))
+         (= end (next-single-property-change beg 'claude-reader-table-row nil end))
+         cell)))
+
+(defun claude-reader--cell-parts (beg end cell)
+  "Return a (START . END) for each line of the column CELL from BEG to END.
+Spaces at both ends of a line are left out."
+  (let ((parts nil))
+    (save-excursion
+      (while (< beg end)
+        (let ((next (next-single-property-change beg 'claude-reader-cell nil end)))
+          (when (eql cell (get-text-property beg 'claude-reader-cell))
+            (goto-char next)
+            (skip-chars-backward " " beg)
+            (let ((stop (point)))
+              (goto-char beg)
+              (skip-chars-forward " " stop)
+              (when (< (point) stop)
+                (push (cons (point) stop) parts))))
+          (setq beg next))))
+    (nreverse parts)))
+
+(defun claude-reader--whole-rows (beg end)
+  "Return (BEG . END), each extended to a whole row if it is in a table."
+  ;; A row's text property also covers the newline after it.  If the selection
+  ;; starts at that newline, leave that row out.
+  (when (get-text-property beg 'claude-reader-table-row)
+    (save-excursion
+      (goto-char beg)
+      (skip-chars-forward "\n" (1- end))
+      (setq beg (point))))
+  (cons (if (get-text-property beg 'claude-reader-table-row)
+            (previous-single-property-change
+             (1+ beg) 'claude-reader-table-row nil (point-min))
+          beg)
+        (if (get-text-property (1- end) 'claude-reader-table-row)
+            (save-excursion
+              (goto-char (next-single-property-change
+                          (1- end) 'claude-reader-table-row nil (point-max)))
+              ;; Leave out the newline, where a closed fold can start.
+              (skip-chars-backward "\n")
+              (point))
+          end)))
+
+(defun claude-reader--cell-text (beg end cell)
+  "Return the text from BEG to END in the column CELL of a table row, unwrapped."
+  (let* ((letters (lambda (beg end)
+                    (apply #'+ (mapcar (lambda (part)
+                                         (- (cdr part) (car part)
+                                            (how-many "[ \t]" (car part) (cdr part))))
+                                       (claude-reader--cell-parts beg end cell)))))
+         (before (funcall letters (car (claude-reader--whole-rows beg end)) beg))
+         (count (funcall letters beg end))
+         (row (get-text-property beg 'claude-reader-table-row))
+         (line (nth (if (= row 0) 0 (1+ row))
+                    (get-text-property beg 'claude-reader-table))))
+    ;; Wrapping drops the spaces at the ends of lines.  To get these spaces back,
+    ;; count the other characters and find them in the original cell.
+    (with-temp-buffer
+      (insert (substring-no-properties
+               (or (nth cell (claude-reader--split-row line)) "")))
+      (goto-char (point-min))
+      (if (not (re-search-forward "[^ \t]" nil t (1+ before)))
+          ""
+        (let ((start (1- (point))))
+          (goto-char start)
+          (re-search-forward "[^ \t]" nil t count)
+          (buffer-substring start (point)))))))
 
 (defun claude-reader--table-markdown (beg end)
-  "Return the Markdown of the table rows from BEG to END, all in one table.
-Return only the selected text if it is inside a cell."
-  (let ((text (buffer-substring-no-properties beg end))
-        (lines (get-text-property beg 'claude-reader-table))
-        ;; A row's text property also covers the newline after it.  If the
-        ;; selection starts at that newline, skip to the next row.
-        (first (get-text-property (save-excursion
-                                    (goto-char beg)
-                                    (skip-chars-forward "\n" (1- end))
-                                    (point))
-                                  'claude-reader-table-row))
+  "Return the Markdown of the table rows from BEG to END, all in one table."
+  (let ((lines (get-text-property beg 'claude-reader-table))
+        (first (get-text-property beg 'claude-reader-table-row))
         (last (get-text-property (1- end) 'claude-reader-table-row)))
-    (if (not (string-match-p "[|\n]" text))
-        text
-      ;; The header, row 0, has two lines: its cells and the dashes below them.
-      (substring-no-properties
-       (string-join (seq-subseq lines (if (= first 0) 0 (1+ first)) (+ last 2))
-                    "\n")))))
+    ;; The header, row 0, has two lines: its cells and the dashes below them.
+    (substring-no-properties
+     (string-join (seq-subseq lines (if (= first 0) 0 (1+ first)) (+ last 2))
+                  "\n"))))
 
-(defun claude-reader--unquoted (pos)
-  "Return the overlay that keeps the text at POS out of quotes, or nil.
+(defun claude-reader--hidden-part (pos)
+  "Return the overlay that keeps the text at POS out of a selection, or nil.
 The overlay is a closed fold, or a button of the reader such as \"Show less\"."
   (or (claude-reader--closed-fold pos)
       (seq-find (lambda (ov) (eq (overlay-get ov 'face) 'claude-reader-fold))
                 (overlays-at pos))))
 
-(defun claude-reader-quote (beg end)
-  "Return the text from BEG to END as a Markdown quote.
-Tables are quoted as Claude wrote them, not as the reader aligns them.
-An ellipsis stands for the text of a closed fold."
-  (let ((parts nil))
+(defun claude-reader--rows-text (beg end)
+  "Return the Markdown from BEG to END, with whole rows of tables.
+An ellipsis stands for the text of a closed fold, and the reader's buttons
+are left out."
+  (pcase-let ((`(,beg . ,end) (claude-reader--whole-rows beg end))
+              (parts nil))
     (while (< beg end)
-      (let ((unquoted (claude-reader--unquoted beg))
+      (let ((hidden (claude-reader--hidden-part beg))
             (next beg)
             (limit (next-single-property-change beg 'claude-reader-table nil end)))
-        (if unquoted
+        (if hidden
             (progn
-              (setq next (min end (overlay-end unquoted)))
+              (setq next (min end (overlay-end hidden)))
               ;; Add one ellipsis, not two, for nested folds.
               (when (and (claude-reader--closed-fold beg)
                          (not (equal (car parts) "…")))
                 (push "…" parts)))
           (while (and (< (setq next (next-overlay-change next)) limit)
-                      (not (claude-reader--unquoted next))))
+                      (not (claude-reader--hidden-part next))))
           (setq next (min next limit))
           (push (if (get-text-property beg 'claude-reader-table)
                     (claude-reader--table-markdown beg next)
                   (buffer-substring-no-properties beg next))
                 parts))
         (setq beg next)))
-    (let ((text (string-trim (string-join (nreverse parts))
-                             "\\(?:[ \t]*\n\\)+")))
-      (when (string-blank-p text)
-        (user-error "Nothing to quote"))
-      (mapconcat (lambda (line) (if (string-empty-p line) ">" (concat "> " line)))
-                 (split-string text "\n") "\n"))))
+    (string-join (nreverse parts))))
+
+(defun claude-reader--selected-text (beg end)
+  "Return the Markdown that a selection from BEG to END takes."
+  (if-let* (((< beg end))
+            (cell (claude-reader--selected-cell beg end)))
+      (claude-reader--cell-text beg end cell)
+    (if (< beg end) (claude-reader--rows-text beg end) "")))
+
+(defun claude-reader--extract-region (extract method)
+  "Return the Markdown that the region takes, for `region-extract-function'.
+Call EXTRACT, the original function, if METHOD is non-nil or the region is a
+rectangle."
+  (if (or method (bound-and-true-p rectangle-mark-mode))
+      (funcall extract method)
+    (claude-reader--selected-text (region-beginning) (region-end))))
+
+(defun claude-reader--highlight-region (highlight beg end window old)
+  "Highlight what the region from BEG to END takes, and return the highlight.
+HIGHLIGHT is the original `redisplay-highlight-region-function', and OLD is
+the highlight that WINDOW has now."
+  (if (or (= beg end) (bound-and-true-p rectangle-mark-mode))
+      (funcall highlight beg end window old)
+    (if-let* ((cell (claude-reader--selected-cell beg end)))
+        (let ((parts (mapcar (lambda (part) (cons (current-buffer) part))
+                             (claude-reader--cell-parts beg end cell))))
+          ;; A new highlight at every redisplay would cause another redisplay.
+          (if (and (eq (car-safe old) 'claude-reader)
+                   (equal parts (mapcar (lambda (ov)
+                                          `(,(overlay-buffer ov) ,(overlay-start ov)
+                                            . ,(overlay-end ov)))
+                                        (cdr old))))
+              old
+            (funcall redisplay-unhighlight-region-function old)
+            (cons 'claude-reader
+                  (mapcar (pcase-lambda (`(,_ ,start . ,stop))
+                            (let ((ov (make-overlay start stop)))
+                              (overlay-put ov 'window window)
+                              (overlay-put ov 'face 'region)
+                              ;; The priority that Emacs gives to the region.
+                              (overlay-put ov 'priority '(nil . 100))
+                              ov))
+                          parts))))
+      (pcase-let ((`(,beg . ,end) (claude-reader--whole-rows beg end)))
+        (funcall highlight beg end window old)))))
+
+(defun claude-reader--unhighlight-region (highlight)
+  "Delete HIGHLIGHT if `claude-reader--highlight-region' made it for a cell."
+  (when (eq (car-safe highlight) 'claude-reader)
+    (mapc #'delete-overlay (cdr highlight))))
+
+;; Add this globally, not only in readers: the window may show another buffer
+;; when Emacs removes the highlight.
+(add-function :before redisplay-unhighlight-region-function
+              #'claude-reader--unhighlight-region)
+
+(defun claude-reader-quote (beg end)
+  "Return the selection from BEG to END as a Markdown quote.
+Blank lines around it are left out."
+  (let ((text (string-trim (claude-reader--selected-text beg end)
+                           "\\(?:[ \t]*\n\\)+")))
+    (when (string-blank-p text)
+      (user-error "Nothing to quote"))
+    (mapconcat (lambda (line) (if (string-empty-p line) ">" (concat "> " line)))
+               (split-string text "\n") "\n")))
 
 ;;; Folding
 
