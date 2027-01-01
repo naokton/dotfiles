@@ -27,7 +27,7 @@
 
 (defcustom claude-reader-history-max-matches 500
   "The number of matching messages after which a search stops.
-The newest sessions are searched first, and side questions after all others."
+The newest sessions are searched first."
   :type 'natnum
   :group 'claude-reader)
 
@@ -64,8 +64,7 @@ Each line starts with the name of the file and a NUL character."
 
 (defun claude-reader-history--each-line (function)
   "Call FUNCTION with the file name of each line of ripgrep's output.
-The current buffer holds the output of `claude-reader-history--rg'.  Point is
-after the file name during the call."
+Point is after the file name during the call."
   (goto-char (point-min))
   (let ((root (claude-reader-history--root))
         (name nil)
@@ -157,10 +156,7 @@ number.  TIME or TOTAL is nil if not found."
 (defun claude-reader-history--sessions (&optional files)
   "Return the sessions of the transcripts FILES, or all if nil, newest first.
 Each session is a plist with :file, :time, :title, :directory and :context.
-The :time is when Claude last replied, or the modification time of the file if
-Claude never did.  The :context is the number of tokens in the context, or nil
-if unknown.  If there are no sessions, return nil, or signal an error if FILES
-is nil."
+If there are no sessions, return nil, or signal an error if FILES is nil."
   (let ((titles (claude-reader-history--titles files))
         (sessions nil))
     (maphash
@@ -222,8 +218,7 @@ is nil."
   "How many previews were interrupted.")
 
 (defun claude-reader-history--lookup (&rest args)
-  "Return the session that `consult--lookup-candidate' finds with ARGS.
-The number of interrupted previews is added as :interruptions."
+  "Return the session that `consult--lookup-candidate' finds with ARGS."
   ;; Consult does not preview the same candidate twice in a row, even if the
   ;; first preview was interrupted.  Add the number of interruptions, so that
   ;; the candidate is different after an interrupted preview.
@@ -265,8 +260,6 @@ The number of interrupted previews is added as :interruptions."
                             (or (claude-reader-history--reader session)
                                 (car (push (claude-reader-history--preview-buffer session)
                                            made))))))
-           ;; If typing interrupted the new preview, keep showing the previous
-           ;; preview.
            (when (or buffer (null session))
              (funcall preview 'preview buffer))
            (when-let* ((window (and buffer (get-buffer-window buffer))))
@@ -328,8 +321,7 @@ the user, and `text' for one of Claude."
                        (uuid (alist-get 'uuid entry))
                        ((claude-reader-history--shown-p uuid file)))
              (push (list file uuid (car message) text) found))))))
-    ;; Ripgrep reads the files in parallel, so the output may not be in the
-    ;; order of FILES.
+    ;; Ripgrep's output is in no fixed order.
     (sort (nreverse found)
           :key (lambda (match) (seq-position files (car match))))))
 
