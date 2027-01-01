@@ -1551,6 +1551,16 @@ META is what its .meta.json has, and ENTRIES its messages."
       (should (eobp))
       (should (< (window-start) (point-max))))))
 
+(ert-deftest claude-reader-test-no-parsers-before-display ()
+  "Redisplay does not create the inline parsers of a whole conversation."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "Go")
+       (claude-reader-test--reply "a1" "u1" "some **bold** text"))
+    (claude-reader-refresh)
+    (run-hook-with-args 'pre-redisplay-functions (selected-window))
+    (should (equal (treesit-parser-list nil nil t)
+                   (list treesit-primary-parser)))))
+
 ;;; Times
 
 (ert-deftest claude-reader-test-dates ()
