@@ -556,5 +556,58 @@ NAME is relative to the projects directory."
           (claude-reader-show-terminal))
         (should (length= sent 1))))))
 
+(ert-deftest claude-reader-history-test-resume-with-draft ()
+  "The resumed session gets the draft, in a terminal shown only if not sent."
+  (dolist (send '(nil t))
+    (claude-reader-history-test--with-terminal
+      (let ((reader (current-buffer))
+            (draft "> 引用\n\n\"a\" $HOME `b` 'c'")
+            (command nil)
+            (failed nil))
+        (cl-letf (((symbol-function 'ghostel)
+                   (lambda (_) (pop-to-buffer terminal) terminal))
+                  ((symbol-function 'ghostel-send-string)
+                   (lambda (string) (setq command (string-trim-right string "\r"))))
+                  ((symbol-function 'claude-reader--session-pid) #'ignore)
+                  ((symbol-function 'claude-reader--check-started)
+                   (lambda (_terminal _id _tries function) (setq failed function))))
+          (claude-reader-resume-with-draft draft send)
+          (should (eq (buffer-local-value 'claude-reader--terminal reader) terminal))
+          (should (eq (and (get-buffer-window terminal) t) (not send)))
+          ;; Run the command with a `claude' that prints its arguments.
+          (should (equal (shell-command-to-string
+                          (concat "claude() { printf '%s|' \"$@\"; }; " command))
+                         (if send
+                             (concat "--resume|1|--|" draft " |")
+                           (concat "--resume|1|--prefill|" draft "|"))))
+          (let ((kill-ring nil)
+                (interprogram-cut-function nil))
+            (funcall failed)
+            (should (equal (car kill-ring) draft))
+            (should (get-buffer-window terminal))))))))
+
+(ert-deftest claude-reader-history-test-resume-in-same-terminal ()
+  "The reader's terminal runs the session again if idle in its directory."
+  (claude-reader-history-test--with-terminal
+    (pcase-dolist (`(,running ,directory) `((nil ,default-directory)
+                                            (t ,default-directory)
+                                            (nil "/")))
+      (let ((new (generate-new-buffer "new"))
+            (sent nil))
+        (setq claude-reader--terminal terminal)
+        (with-current-buffer terminal
+          (setq default-directory directory))
+        (unwind-protect
+            (cl-letf (((symbol-function 'ghostel) (lambda (_) new))
+                      ((symbol-function 'ghostel-command-running-p)
+                       (lambda () running))
+                      ((symbol-function 'ghostel-send-string)
+                       (lambda (_) (setq sent (current-buffer)))))
+              (claude-reader--resume "1" nil)
+              (should (eq (eq sent terminal)
+                          (and (not running) (not (equal directory "/")))))
+              (should (eq claude-reader--terminal sent)))
+          (kill-buffer new))))))
+
 (provide 'claude-reader-history-test)
 ;;; claude-reader-history-test.el ends here

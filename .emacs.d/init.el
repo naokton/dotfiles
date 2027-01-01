@@ -39,8 +39,13 @@ SEND is non-nil once the draft is finished to be sent.")
     "Alist of (SESSION . QUOTE).
 Each QUOTE is added to the draft of its SESSION when that draft is shown.")
 
-  (defvar-local my/claude-draft--file nil
-    "The draft file that this `string-edit' buffer edits.")
+  (defvar-local my/claude-draft--source nil
+    "The draft file that this `string-edit' buffer edits.
+If Claude Code is not running the session, no draft file exists, and the value
+is the session's reader.")
+
+  (defvar my/claude-draft--sending nil
+    "Non-nil if the draft being finished is to be sent, not only put in the prompt box.")
 
   (defun my/claude-draft-session (file)
     "Return the session id in the name of the draft FILE, or nil if not a draft."
@@ -69,10 +74,8 @@ Each QUOTE is added to the draft of its SESSION when that draft is shown.")
   (defun my/claude-draft-send ()
     "Finish the draft and send it."
     (interactive)
-    (when-let* ((target (assoc (my/claude-draft-session my/claude-draft--file)
-                               my/claude-draft-targets)))
-      (setf (cddr target) t))
-    (string-edit-done))
+    (let ((my/claude-draft--sending t))
+      (string-edit-done)))
 
   (defvar-keymap my/claude-draft-send-mode-map
     "C-c C-<return>" #'my/claude-draft-send)
@@ -89,15 +92,11 @@ Each QUOTE is added to the draft of its SESSION when that draft is shown.")
     (let* ((file (buffer-file-name draft))
            (session (my/claude-draft-session file))
            (target (my/claude-draft--target session))
-           (edit (seq-find (lambda (buf)
-                             (equal (buffer-local-value 'my/claude-draft--file buf)
-                                    file))
-                           (buffer-list))))
+           (edit (find-buffer 'my/claude-draft--source file)))
       (when (or target (not edit))
         (setf (alist-get session my/claude-draft-targets nil 'remove #'equal) target))
       (if edit
-          (pop-to-buffer edit '((display-buffer-reuse-window
-                                 display-buffer-below-selected)))
+          (my/claude-draft--show edit)
         (my/claude-draft--edit-new draft file))
       (when target
         (with-current-buffer (window-buffer)
@@ -105,6 +104,11 @@ Each QUOTE is added to the draft of its SESSION when that draft is shown.")
       (when-let* ((quote (alist-get session my/claude-draft-quotes nil nil #'equal)))
         (setf (alist-get session my/claude-draft-quotes nil 'remove #'equal) nil)
         (my/claude-draft--add-quote quote))))
+
+  (defun my/claude-draft--show (edit)
+    "Select the window of the `string-edit' buffer EDIT, or show it below."
+    (pop-to-buffer edit '((display-buffer-reuse-window
+                           display-buffer-below-selected))))
 
   (defun my/claude-draft--add-quote (quote)
     "Add QUOTE to the end of the draft in the selected window, and put point below it."
@@ -127,10 +131,13 @@ Each QUOTE is added to the draft of its SESSION when that draft is shown.")
                  :major-mode-sym #'markdown-ts-mode)
     (set-window-point nil (1+ (buffer-size draft)))
     (with-current-buffer (window-buffer)
-      (setq my/claude-draft--file file)))
+      (setq my/claude-draft--source file)))
 
   (defun my/claude-draft--finish (file text)
     "Save TEXT as the draft FILE and give it back to Claude Code."
+    (when-let* ((target (assoc (my/claude-draft-session file)
+                               my/claude-draft-targets)))
+      (setf (cddr target) my/claude-draft--sending))
     (if-let* ((draft (find-buffer-visiting file)))
         (progn
           (with-current-buffer draft
@@ -843,16 +850,85 @@ current prompt draft with emacsclient."
   :commands claude-reader-toggle
   :autoload claude-reader-terminal-session-id
   :config
+  (defun my/claude-reader--edit-past-draft (quote)
+    "Edit a draft for this reader's session, which Claude Code is not running.
+Finishing the draft resumes the session.  If the draft is already open, show
+the draft again.  Add QUOTE, if non-nil, to the end of the draft."
+    (let ((reader (current-buffer)))
+      (if-let* ((edit (find-buffer 'my/claude-draft--source reader)))
+          (my/claude-draft--show edit)
+        ;; If the session is running outside Emacs, fail now, not after the user
+        ;; has written the draft.
+        (let ((id (claude-reader-past-session-id)))
+          (string-edit nil ""
+                       (lambda (text) (my/claude-reader--resume reader id text))
+                       :major-mode-sym #'markdown-ts-mode))
+        (with-current-buffer (window-buffer)
+          (setq my/claude-draft--source reader)
+          (my/claude-draft-send-mode)))
+      (when quote
+        (my/claude-draft--add-quote quote))))
+
+  (defun my/claude-reader--running-terminal ()
+    "Return this reader's terminal if Claude Code is running in it, or nil."
+    (when-let* ((terminal (claude-reader-find-terminal))
+                ((with-current-buffer terminal (my/ghostel-claude-running-p))))
+      terminal))
+
+  (defun my/claude-reader--fill-prompt-box (terminal text)
+    "Put TEXT in the prompt box of Claude Code in TERMINAL, and show TERMINAL.
+Signal an error if Claude Code is asking something, as TEXT would answer."
+    (when (ghostel-status-buffer-state terminal '(blocked))
+      (user-error "Claude Code is asking something"))
+    (with-current-buffer terminal
+      (ghostel-paste-string text))
+    (claude-reader-show-terminal))
+
+  (defun my/claude-reader--resume (reader id text)
+    "Resume READER's session, whose id is ID, with the draft TEXT.
+If the session was resumed while the draft was open, only put TEXT in the
+prompt box.  After an error, add TEXT to the kill ring."
+    (let ((send my/claude-draft--sending)
+          (text (string-trim-right text)))
+      (if (and send (string-empty-p text))
+          (message "The draft is empty: nothing sent")
+        (condition-case err
+            (progn
+              (when-let* ((win (get-buffer-window reader)))
+                (select-window win))
+              (with-current-buffer reader
+                (let ((terminal (my/claude-reader--running-terminal)))
+                  ;; The user can run another session in the reader's terminal
+                  ;; while the draft is open.
+                  (unless (equal id (if terminal
+                                        (claude-reader-terminal-session-id terminal)
+                                      (claude-reader-past-session-id)))
+                    (user-error "This reader has changed to another session"))
+                  (if (not terminal)
+                      (claude-reader-resume-with-draft text send)
+                    (my/claude-reader--fill-prompt-box terminal text)
+                    (when send
+                      (message "The session already runs: the draft is in its prompt box, not sent"))))))
+          (error
+           (kill-new text)
+           (message "%s: the draft is in the kill ring"
+                    (error-message-string err)))))))
+
   (defun my/claude-reader-compose ()
     "Compose a prompt for this reader's session below the reader.
-If the region is active, add it to the end of the draft as a quote."
+If the region is active, add a quote of the region to the end of the prompt.
+If Claude Code is not running the session, finishing the prompt resumes the
+session."
     (interactive)
     (let ((quote (and (use-region-p)
-                      (claude-reader-quote (region-beginning) (region-end)))))
-      (with-current-buffer (claude-reader-terminal)
-        (unless (my/ghostel-claude-running-p)
-          (user-error "Claude Code is not running in this reader's terminal"))
-        (my/ghostel-claude-compose quote))
+                      (claude-reader-quote (region-beginning) (region-end))))
+          (terminal (my/claude-reader--running-terminal)))
+      (if (and terminal
+               (not (find-buffer 'my/claude-draft--source (current-buffer))))
+          (with-current-buffer terminal
+            (my/ghostel-claude-compose quote))
+        (save-current-buffer
+          (my/claude-reader--edit-past-draft quote)))
       (deactivate-mark)))
   (keymap-set claude-reader-mode-map "e" #'my/claude-reader-compose))
 

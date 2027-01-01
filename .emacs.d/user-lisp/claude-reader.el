@@ -49,6 +49,7 @@
 (require 'text-property-search)
 
 (declare-function ghostel "ghostel")
+(declare-function ghostel-command-running-p "ghostel")
 (declare-function ghostel-foreground-pid "ghostel")
 (declare-function ghostel-send-string "ghostel")
 (declare-function ghostel-status-mode-line "ghostel-status")
@@ -2709,7 +2710,7 @@ In a reader, quit the reader."
   (interactive)
   (claude-reader--update t))
 
-(defun claude-reader--find-terminal ()
+(defun claude-reader-find-terminal ()
   "Return this reader's terminal, or nil.
 If the reader has no live terminal, look for a terminal that runs the same
 session, and attach that terminal to this reader if the terminal has none."
@@ -2726,24 +2727,55 @@ session, and attach that terminal to this reader if the terminal has none."
 
 (defun claude-reader-terminal ()
   "Return this reader's terminal, a ghostel buffer."
-  (or (claude-reader--find-terminal)
+  (or (claude-reader-find-terminal)
       (user-error (substitute-command-keys
                    "This session has no terminal: \\<claude-reader-mode-map>\\[claude-reader-show-terminal] resumes it in a new one"))))
 
 (defun claude-reader--shown-session-id ()
+  (when claude-reader--agent-id
+    (user-error "This is a subagent's conversation"))
   (file-name-base (or claude-reader--transcript
                       (user-error "This reader has no session yet"))))
 
-(defun claude-reader--resume ()
+(defun claude-reader-past-session-id ()
+  "Return the id of this reader's session.
+Signal an error if a process is running the session."
   (let ((id (claude-reader--shown-session-id)))
     ;; Do not run the session twice, because both processes would write to the
     ;; transcript.
     (when-let* ((pid (claude-reader--session-pid id)))
-      (user-error "This session already runs elsewhere, in process %d" pid))
-    (let ((terminal (ghostel t)))
-      (with-current-buffer terminal
-        (ghostel-send-string (format "claude --resume %s\r" id)))
-      terminal)))
+      (user-error "This session already runs in process %d" pid))
+    id))
+
+(defun claude-reader--resume (id action &optional arguments)
+  "Resume this reader's session ID in a terminal, and return the terminal.
+If the shell of the reader's terminal is idle in the session's directory, use
+that terminal.  Otherwise create a terminal, and display the new terminal with
+ACTION, a `display-buffer' action.
+ARGUMENTS is nil or a string to add to the shell command, already quoted and
+starting with a space."
+  (let* ((directory default-directory)
+         (old (and (buffer-live-p claude-reader--terminal)
+                   (with-current-buffer claude-reader--terminal
+                     (and (not (ghostel-command-running-p))
+                          (file-equal-p default-directory directory)))
+                   claude-reader--terminal))
+         (terminal (or old
+                       (let ((display-buffer-overriding-action action))
+                         (save-current-buffer (ghostel t))))))
+    (with-current-buffer terminal
+      (ghostel-send-string (concat
+                            ;; Delete what the user may have typed at the
+                            ;; prompt, with C-u.
+                            (and old "\C-u")
+                            "claude --resume " id arguments "\r")))
+    (claude-reader--attach terminal)))
+
+(defun claude-reader--terminal-action ()
+  "Return the `display-buffer' action that shows a terminal below its reader."
+  `((display-buffer-reuse-window display-buffer-below-selected)
+    ;; Add a row for the mode line.
+    (window-height . ,(1+ claude-reader-terminal-height))))
 
 (defun claude-reader-show-terminal ()
   "Show this reader's terminal in a window below the selected one, and select it.
@@ -2751,14 +2783,63 @@ If the session runs in no terminal, resume the session in a new one.  The
 window has `claude-reader-terminal-height' rows, and \\[delete-window] in the
 window closes it again."
   (interactive)
-  (let ((action `((display-buffer-reuse-window display-buffer-below-selected)
-                  ;; Add a row for the mode line.
-                  (window-height . ,(1+ claude-reader-terminal-height)))))
-    (pop-to-buffer (or (claude-reader--find-terminal)
-                       (claude-reader--attach
-                        (let ((display-buffer-overriding-action action))
-                          (save-current-buffer (claude-reader--resume)))))
+  (let ((action (claude-reader--terminal-action)))
+    (pop-to-buffer (or (claude-reader-find-terminal)
+                       (claude-reader--resume (claude-reader-past-session-id) action))
                    action)))
+
+(defun claude-reader--draft-arguments (file send)
+  "Return the arguments that give Claude Code the draft in FILE.
+If SEND is non-nil, Claude Code sends the draft.  Otherwise Claude Code puts
+the draft in the prompt box.  The shell deletes FILE."
+  (format (if send
+              ;; With the space at the end, the draft "doctor" does not run
+              ;; `claude doctor'.
+              " -- \"$(cat %1$s; rm %1$s) \""
+            ;; `claude --help' does not list `--prefill', so an update of Claude
+            ;; Code may remove the option.
+            " --prefill \"$(cat %1$s; rm %1$s)\"")
+          (shell-quote-argument file)))
+
+(defun claude-reader--check-started (terminal id tries function)
+  "Call FUNCTION if the session ID does not start to run in TERMINAL.
+Check TRIES times, every half second."
+  (run-with-timer
+   0.5 nil
+   (lambda ()
+     (unless (equal id (claude-reader-terminal-session-id terminal))
+       (if (> tries 1)
+           (claude-reader--check-started terminal id (1- tries) function)
+         (funcall function))))))
+
+(defun claude-reader-resume-with-draft (draft send)
+  "Resume this reader's session in a terminal, with the string DRAFT.
+If SEND is non-nil, send DRAFT, and do not show the terminal.  Otherwise
+put DRAFT in the prompt box, and show the terminal as
+`claude-reader-show-terminal' does.
+If Claude Code does not start within 5 seconds, show the terminal, and add
+DRAFT to the kill ring."
+  (let* ((reader (current-buffer))
+         (id (claude-reader-past-session-id))
+         (file (make-temp-file "claude-draft-" nil nil draft))
+         (terminal (claude-reader--resume
+                    id
+                    (if send
+                        '(display-buffer-no-window (allow-no-window . t))
+                      (claude-reader--terminal-action))
+                    (claude-reader--draft-arguments file send))))
+    (unless send
+      (claude-reader-show-terminal))
+    (claude-reader--check-started
+     terminal id 10
+     (lambda ()
+       (kill-new draft)
+       (when (and (buffer-live-p terminal) (not (get-buffer-window terminal t)))
+         (if-let* ((window (get-buffer-window reader t)))
+             (with-selected-window window
+               (display-buffer terminal (claude-reader--terminal-action)))
+           (display-buffer terminal)))
+       (message "Claude Code has not started yet: the draft is also in the kill ring")))))
 
 (defconst claude-reader--btw-prefix "btw: "
   "Start of the name of a side question's session.")
@@ -2781,8 +2862,6 @@ The fork has the same permissions as any new session.  It can change files,
 even while this session is working.
 \\<claude-reader-mode-map>\\[quit-window] in the new reader shows the terminal of the fork."
   (interactive (list (read-string "btw: " nil nil nil t)) claude-reader-mode)
-  (when claude-reader--agent-id
-    (user-error "This is a subagent's conversation"))
   (when (string-blank-p question)
     (user-error "No question"))
   (let* ((name (concat claude-reader--btw-prefix (truncate-string-to-width
