@@ -452,6 +452,21 @@ Indent the lines after the first by INDENT columns."
                        (lambda (_)
                          (markdown-table-layout--toggle-row overlays t))))))))
 
+;; The overlays at the ends of each line are not invisible, so isearch takes a
+;; match that touches them for visible text, and does not open the row.
+(defun markdown-table-layout--open-match (beg end)
+  "Show the source of the rows that isearch matches from BEG to END.
+Return t, as the match is accepted."
+  (when (eq search-invisible 'open)
+    (dolist (overlay (overlays-in beg end))
+      (when (and (overlay-get overlay 'markdown-table-layout-shown)
+                 ;; The source is not shown yet.
+                 (or (overlay-get overlay 'display)
+                     (overlay-get overlay 'invisible)))
+        (isearch-open-overlay-temporary overlay)
+        (push overlay isearch-opened-overlays))))
+  t)
+
 (defun markdown-table-layout--rows (table)
   "Return the start and end of each row of the tree-sitter node TABLE, as conses."
   (save-excursion
@@ -557,6 +572,8 @@ This is for `markdown-ts-view-mode'.  The text of the buffer does not change."
                   #'markdown-table-layout--follow-width 90 t)
         (add-hook 'text-scale-mode-hook #'markdown-table-layout--refresh nil t)
         (add-hook 'change-major-mode-hook #'markdown-table-layout--turn-off nil t)
+        (add-function :after-while (local 'isearch-filter-predicate)
+                      #'markdown-table-layout--open-match)
         (when-let* ((window (get-buffer-window nil t)))
           (markdown-table-layout--follow-width window)))
     (jit-lock-unregister #'markdown-table-layout--fontify)
@@ -564,6 +581,8 @@ This is for `markdown-ts-view-mode'.  The text of the buffer does not change."
                  #'markdown-table-layout--follow-width t)
     (remove-hook 'text-scale-mode-hook #'markdown-table-layout--refresh t)
     (remove-hook 'change-major-mode-hook #'markdown-table-layout--turn-off t)
+    (remove-function (local 'isearch-filter-predicate)
+                     #'markdown-table-layout--open-match)
     (setq markdown-table-layout--width nil)
     (save-restriction
       (widen)

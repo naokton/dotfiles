@@ -137,13 +137,20 @@
 
 (ert-deftest markdown-table-layout-test-search ()
   "A row found by isearch shows its source until the search ends."
-  (markdown-table-layout-test--with-buffer "|a|\n|-|\n|one two three|\n" 14
-    (let ((overlay (markdown-table-layout-test--line "three"))
-          (laid-out (markdown-table-layout-test--shown)))
+  (markdown-table-layout-test--with-buffer
+      "|a|\n|-|\n|one two three four five six|\n" 14
+    (let ((laid-out (markdown-table-layout-test--shown)))
       (should (string-search "| one two   |\n| three     |" laid-out))
-      (funcall (overlay-get overlay 'isearch-open-invisible-temporary) overlay nil)
-      (should (string-suffix-p "\n|one two three|\n" (markdown-table-layout-test--shown)))
-      (funcall (overlay-get overlay 'isearch-open-invisible) overlay)
+      (goto-char (point-min))
+      (isearch-mode t)
+      ;; Search for several words, because some are split between two overlays.
+      (dolist (word '("one" "two" "three" "four" "five" "six" "x"))
+        (setq isearch-string "" isearch-message "")
+        (isearch-process-search-string word word)
+        (should isearch-success)
+        (should (string-suffix-p "\n|one two three four five six|\n"
+                                 (markdown-table-layout-test--shown))))
+      (isearch-exit)
       (should (equal (markdown-table-layout-test--shown) laid-out)))))
 
 (ert-deftest markdown-table-layout-test-links ()
