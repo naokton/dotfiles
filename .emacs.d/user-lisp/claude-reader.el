@@ -2177,10 +2177,11 @@ without the branches left."
             (setq entries (claude-reader--current-entries entries parents))))
         (save-excursion
           (claude-reader--insert-entries entries))
-        ;; Parse a whole conversation now.  If redisplay did, it would create an
-        ;; inline parser for every paragraph, visible or not, which is slow.
-        ;; New messages are left to redisplay, because they can change how the
-        ;; text before them is parsed, and it fontifies that text again.
+        ;; Parse the whole conversation before Emacs draws the window, to show it
+        ;; faster.  When Emacs draws a conversation that is not parsed yet, it
+        ;; creates a tree-sitter parser for every paragraph, even those not
+        ;; visible, which can take over a second.  New messages have few
+        ;; paragraphs, so they do not need this.
         (when (zerop claude-reader--offset)
           (treesit-parser-root-node treesit-primary-parser))))
     (setq claude-reader--offset offset)))
@@ -2305,14 +2306,15 @@ If AGAIN is non-nil, read the whole transcript again."
 (defun claude-reader--show (reader)
   (with-current-buffer reader (claude-reader--update))
   (pop-to-buffer-same-window reader)
-  ;; At the end, the window follows new messages.  Go there before `redisplay',
-  ;; which would otherwise fontify the start of the conversation too.
+  ;; Move to the last message first, so that `redisplay' does not draw the
+  ;; start of the conversation, which would take extra time.
   (goto-char (point-max))
   (recenter -1)
   ;; Fit the tables in the window now: doing it later can move point.
   (redisplay)
-  ;; Recenter again, because fitting the tables can change their heights.
-  ;; Not left to redisplay: see `claude-reader--scroll-to-end'.
+  ;; Put the last line at the bottom of the window again.  `redisplay' has
+  ;; fitted the tables to the window, which can change their heights and leave
+  ;; a gap below that line.
   (recenter -1)
   (unless claude-reader--timer
     (setq claude-reader--timer
