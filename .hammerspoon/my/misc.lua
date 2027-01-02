@@ -1,6 +1,7 @@
 -- =================================================
 -- Swim
 hs.loadSpoon("Swim")
+spoon.Swim.passthroughApps = {"com.apple.ScreenSharing"}
 spoon.Swim:start()
 
 -- =================================================
