@@ -764,8 +764,8 @@ ISO 8601 time.
 ;;
 ;; The cells of a table wider than the window are wrapped.  A row then takes
 ;; several lines, and a row of dashes separates the rows.  The table keeps its
-;; cells in a text property, to be wrapped again when the window's width
-;; changes.
+;; Markdown lines in a text property, to be wrapped again when the window's
+;; width changes, and to be copied.
 ;;
 ;; In Markdown, the header of a table is a single line.  If a header is wrapped,
 ;; the parser takes all its lines but the last for a paragraph, together with
@@ -936,9 +936,11 @@ columns by `string-width', and ALIGNS are their alignments."
            (seq-map-indexed
             (lambda (width i)
               (prog1 (concat pipe
-                             (claude-reader--pad (or (nth n (nth i wrapped)) "")
-                                                 width (nth i chars)
-                                                 (nth i aligns) column))
+                             (propertize
+                              (claude-reader--pad (or (nth n (nth i wrapped)) "")
+                                                  width (nth i chars)
+                                                  (nth i aligns) column)
+                              'claude-reader-cell i))
                 (setq column (+ column width 3))))
             widths))
           pipe)))
@@ -1014,11 +1016,12 @@ If SCALE is non-nil, the font size of TEXT is multiplied by SCALE."
     (put-text-property beg (point) 'face
                        '(markdown-ts-table-header markdown-ts-table))))
 
-(defun claude-reader--format-table (rows &optional width)
-  "Return the table ROWS aligned, and wrapped to WIDTH if non-nil.
-Each of ROWS is a list of cells, and the second row is the row of dashes.
+(defun claude-reader--format-table (lines &optional width)
+  "Return the table of the Markdown LINES aligned, and wrapped to WIDTH if non-nil.
+The second of LINES is the row of dashes.
 WIDTH is in columns of the font before `text-scale-mode' changes its size."
-  (let* ((latin (claude-reader--text-size "a"))
+  (let* ((rows (mapcar #'claude-reader--split-row lines))
+         (latin (claude-reader--text-size "a"))
          (scale (/ (float (cdr latin)) (cdr (claude-reader--text-size "あ"))))
          ;; Do not scale CJK characters that are not taller.
          (scale (and (< scale 1) scale))
@@ -1068,7 +1071,7 @@ WIDTH is in columns of the font before `text-scale-mode' changes its size."
                    (cons header body)))
                  0 -1)))
     (propertize (if scale (claude-reader--scale-cjk table scale) table)
-                'claude-reader-table rows
+                'claude-reader-table lines
                 'claude-reader-layout (list widths scale claude-reader--cjk-ratio))))
 
 ;;; Buttons
@@ -1330,8 +1333,7 @@ would include every later part."
                   (delete-region beg (point))
                   (insert (with-current-buffer reader
                             ;; Measure the text with the fonts of the reader.
-                            (claude-reader--format-table
-                             (mapcar #'claude-reader--split-row lines) width))
+                            (claude-reader--format-table lines width))
                           "\n"))))))
         (buffer-substring (point-min) (1- (point-max)))))))
 
