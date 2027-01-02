@@ -313,7 +313,7 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
   (when-let* ((file (claude-reader--session-file terminal)))
     (alist-get 'sessionId (claude-reader--read-json file))))
 
-(defun claude-reader--session-terminal (id)
+(defun claude-reader-session-terminal (id)
   "Return the ghostel buffer where the session ID runs, or nil."
   (seq-find (lambda (terminal)
               (equal id (claude-reader-terminal-session-id terminal)))
@@ -2649,7 +2649,7 @@ does not exist."
 
 (defun claude-reader-open-transcript (transcript directory)
   "Show the session of the file TRANSCRIPT, which ran in DIRECTORY."
-  (let ((terminal (claude-reader--session-terminal (file-name-base transcript))))
+  (let ((terminal (claude-reader-session-terminal (file-name-base transcript))))
     (claude-reader--show
      (cond (terminal (claude-reader--buffer-for terminal))
            ;; Do not use a reader with a live terminal, because such a reader
@@ -2708,7 +2708,7 @@ session, and attach that terminal to this reader if the terminal has none."
   (if (buffer-live-p claude-reader--terminal)
       claude-reader--terminal
     (when-let* ((transcript claude-reader--transcript)
-                (terminal (claude-reader--session-terminal
+                (terminal (claude-reader-session-terminal
                            (file-name-base transcript))))
       (unless (claude-reader-terminal-reader terminal)
         (claude-reader--attach terminal))

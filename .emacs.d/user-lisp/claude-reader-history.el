@@ -245,7 +245,7 @@ If there are no sessions, return nil, or signal an error if FILES is nil."
 (defun claude-reader-history--reader (session)
   "Return the reader that opening SESSION would reuse, or nil."
   (let* ((file (plist-get session :file))
-         (terminal (claude-reader--session-terminal (file-name-base file))))
+         (terminal (claude-reader-session-terminal (file-name-base file))))
     (or (and terminal (claude-reader-terminal-reader terminal))
         (claude-reader--past-reader file))))
 
