@@ -788,6 +788,29 @@ USAGE is an alist of the tokens."
       (should-not (seq-some (lambda (ov) (eq (overlay-get ov 'face) 'region))
                             (overlays-in (point-min) (point-max)))))))
 
+;;; Quotes
+
+(defun claude-reader-test--quote (from to)
+  "Quote the reader's text from the start of FROM to the end of the next TO."
+  (let ((beg (claude-reader-test--find from)))
+    (save-excursion
+      (goto-char beg)
+      (claude-reader-quote beg (search-forward to)))))
+
+(ert-deftest claude-reader-test-quote-text ()
+  "A quote has the Markdown of the text, without the newlines around it."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "hi")
+       (claude-reader-test--reply
+        "a1" "u1" "Use **A** or [B](https://b.example).\n\n  - one\n  - two\n\n> old"))
+    (should (equal (claude-reader-test--quote "A" "B") "> A** or [B"))
+    (should (equal (claude-reader-test--quote "Use" "> old\n")
+                   (concat "> Use **A** or [B](https://b.example).\n>\n"
+                           ">   - one\n>   - two\n>\n> > old")))
+    (should (equal (claude-reader-test--quote "\n  - one" "one\n") ">   - one"))
+    (goto-char (claude-reader-test--find "\n\n  - one"))
+    (should-error (claude-reader-quote (point) (+ (point) 2)) :type 'user-error)))
+
 ;;; Folding
 
 (defun claude-reader-test--lines (n)

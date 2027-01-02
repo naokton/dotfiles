@@ -1415,11 +1415,11 @@ nothing if the width has not changed."
   (when-let* ((window (get-buffer-window nil t)))
     (claude-reader--wrap-tables window)))
 
-;;; Selecting
+;;; Selecting and quoting
 
 ;; A selection inside one cell of a table takes only the selected text.  Any
 ;; other selection takes whole rows of the tables that it touches.  The region
-;; is highlighted accordingly, and the same text is copied.
+;; is highlighted accordingly, and the same text is copied and quoted.
 
 (defun claude-reader--selected-cell (beg end)
   "Return the column of the table cell that BEG to END starts and ends in.
@@ -1592,6 +1592,16 @@ the highlight that WINDOW has now."
 ;; when Emacs removes the highlight.
 (add-function :before redisplay-unhighlight-region-function
               #'claude-reader--unhighlight-region)
+
+(defun claude-reader-quote (beg end)
+  "Return the selection from BEG to END as a Markdown quote.
+Blank lines around it are left out."
+  (let ((text (string-trim (claude-reader--selected-text beg end)
+                           "\\(?:[ \t]*\n\\)+")))
+    (when (string-blank-p text)
+      (user-error "Nothing to quote"))
+    (mapconcat (lambda (line) (if (string-empty-p line) ">" (concat "> " line)))
+               (split-string text "\n") "\n")))
 
 ;;; Folding
 
