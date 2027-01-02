@@ -35,6 +35,9 @@
     "Alist of (SESSION TERMINAL . SEND) for the open drafts.
 SEND is non-nil once the draft is finished to be sent.")
 
+  (defvar-local my/claude-draft-quote nil
+    "Used to pass a quote from claude-reader to the draft.")
+
   (defvar-local my/claude-draft--file nil
     "The draft file that this `string-edit' buffer edits.")
 
@@ -97,7 +100,20 @@ SEND is non-nil once the draft is finished to be sent.")
         (my/claude-draft--edit-new draft file))
       (when target
         (with-current-buffer (window-buffer)
-          (my/claude-draft-send-mode)))))
+          (my/claude-draft-send-mode)))
+      (when-let* ((terminal (claude-reader-session-terminal session))
+                  (quote (buffer-local-value 'my/claude-draft-quote terminal)))
+        (with-current-buffer terminal
+          (setq my/claude-draft-quote nil))
+        (my/claude-draft--add-quote quote))))
+
+  (defun my/claude-draft--add-quote (quote)
+    "Add QUOTE to the end of the draft in the selected window, and put point below it."
+    (with-current-buffer (window-buffer)
+      (goto-char (point-max))
+      (unless (bobp)
+        (ensure-empty-lines 1))
+      (insert quote "\n\n")))
 
   (defun my/claude-draft--edit-new (draft file)
     (string-edit nil (with-current-buffer draft (buffer-string))
@@ -761,8 +777,11 @@ Split a window only when no other window exists."
                 (args (alist-get 'args (process-attributes pid))))
       (equal (file-name-nondirectory (car (split-string args))) "claude")))
 
-  (defun my/ghostel-claude-compose ()
-    "Run Claude Code's /compose in this terminal by its key, C-x C-o."
+  (defun my/ghostel-claude-compose (&optional quote)
+    "Run Claude Code's /compose in this terminal by its key, C-x C-o.
+Add QUOTE, if non-nil, to the end of the draft."
+    ;; Set it to nil too, to drop the quote of a draft that failed to open.
+    (setq my/claude-draft-quote quote)
     (ghostel-send-key "x" "ctrl")
     (ghostel-send-key "o" "ctrl"))
 
@@ -816,15 +835,19 @@ current prompt draft with emacsclient."
   ;; In user-lisp. Shows the messages of the Claude Code session in a ghostel
   ;; terminal in variable pitch, in the terminal's window.
   :commands claude-reader-toggle
-  :autoload claude-reader-terminal-session-id
+  :autoload claude-reader-session-terminal claude-reader-terminal-session-id
   :config
   (defun my/claude-reader-compose ()
-    "Compose a prompt for this reader's session below the reader."
+    "Compose a prompt for this reader's session below the reader.
+If the region is active, add it to the end of the draft as a quote."
     (interactive)
-    (with-current-buffer (claude-reader-terminal)
-      (unless (my/ghostel-claude-running-p)
-        (user-error "Claude Code is not running in this reader's terminal"))
-      (my/ghostel-claude-compose)))
+    (let ((quote (and (use-region-p)
+                      (claude-reader-quote (region-beginning) (region-end)))))
+      (with-current-buffer (claude-reader-terminal)
+        (unless (my/ghostel-claude-running-p)
+          (user-error "Claude Code is not running in this reader's terminal"))
+        (my/ghostel-claude-compose quote))
+      (deactivate-mark)))
   (keymap-set claude-reader-mode-map "e" #'my/claude-reader-compose))
 
 (leaf ultra-scroll
