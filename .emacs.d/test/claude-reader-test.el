@@ -684,6 +684,67 @@ USAGE is an alist of the tokens."
       (should (string-suffix-p " First" (nth 0 labels)))
       (should (string-suffix-p " Second" (nth 1 labels))))))
 
+;;; Selecting
+
+(defun claude-reader-test--copy (from to)
+  "Copy the reader's text from the start of FROM to the end of the next TO."
+  (save-excursion
+    (goto-char (claude-reader-test--find from))
+    (push-mark nil t)
+    (search-forward to)
+    (funcall region-extract-function nil)))
+
+(ert-deftest claude-reader-test-copy-folded ()
+  "Copied text has neither the text of closed folds nor the reader's buttons."
+  (claude-reader-test--with-turns
+    (should (equal (claude-reader-test--copy "line 9" "reply 2")
+                   "line 9\nline 10…\n\n\nreply 2"))
+    (goto-char (claude-reader-test--find "line 10"))
+    (claude-reader-toggle-fold)
+    (let ((copied (claude-reader-test--copy "line 29" "reply 2")))
+      (should (string-prefix-p "line 29\nline 30\n" copied))
+      (should-not (string-search "Show less" copied)))))
+
+(ert-deftest claude-reader-test-copy-table ()
+  "A table is copied by rows, as Claude wrote it, also after it is wrapped again."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "hi")
+       (claude-reader-test--reply
+        "a1" "u1" (concat "before\n\n| a | b |\n|---|---|\n"
+                          "| [x](https://x.example) | one two three four five |\n"
+                          "| y | `z` |\n\nafter")))
+    (dolist (width '(80 20))
+      (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) width)))
+        (claude-reader--wrap-tables (selected-window)))
+      (should (eq (< width 30) (not (claude-reader-test--shown-p "one two three four five"))))
+      (should (equal (claude-reader-test--copy "before" "after")
+                     (concat "before\n\n| a | b |\n|---|---|\n"
+                             "| [x](https://x.example) | one two three four five |\n"
+                             "| y | `z` |\n\nafter")))
+      (should (equal (claude-reader-test--copy "| a" "b") "| a | b |\n|---|---|"))
+      (should (equal (claude-reader-test--copy "one" "`z`")
+                     (concat "| [x](https://x.example) | one two three four five |\n"
+                             "| y | `z` |")))
+      ;; A selection that starts at the end of a row does not include that row.
+      (should (equal (string-trim-left (claude-reader-test--copy "\n| y" "`z`"))
+                     "| y | `z` |"))
+      ;; Inside a cell, only the selected text, without the line breaks that
+      ;; the reader adds.
+      (should (equal (claude-reader-test--copy "ne" "fiv") "ne two three four fiv"))
+      (should (equal (claude-reader-test--copy "three" "four") "three four"))
+      (should (equal (claude-reader-test--copy "x" "x") "x")))))
+
+(ert-deftest claude-reader-test-copy-table-before-fold ()
+  "A copied row does not include the closed fold that starts after the row."
+  (let ((claude-reader-prompt-max-lines 3))
+    (claude-reader-test--with-reader
+        ((claude-reader-test--prompt
+          "u1" nil (concat "| a | b |\n|---|---|\n"
+                           (mapconcat (lambda (n) (format "| r%d | x%d |\n" n n))
+                                      (number-sequence 1 9)))))
+      (should (equal (claude-reader-test--copy "r1" "x1") "| r1 | x1 |"))
+      (should (equal (claude-reader-test--copy "r1" "r2") "| r1 | x1 |…")))))
+
 ;;; Folding
 
 (defun claude-reader-test--lines (n)
