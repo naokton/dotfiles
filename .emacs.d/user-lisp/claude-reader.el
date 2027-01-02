@@ -283,6 +283,8 @@ Opened text has an overlay with the priority -1, so use a lower priority."
                 #'claude-reader--fill-prefix '((depth . -100)))
   (add-function :around (local 'region-extract-function)
                 #'claude-reader--extract-region)
+  (add-function :around (local 'redisplay-highlight-region-function)
+                #'claude-reader--highlight-region)
   ;; With depth 90, fit the tables after `center-margin-mode' sets the margins
   ;; in the same hook.  The width of the tables depends on the margins.
   (add-hook 'window-size-change-functions #'claude-reader--wrap-tables 90 t)
@@ -1416,7 +1418,8 @@ nothing if the width has not changed."
 ;;; Selecting
 
 ;; A selection inside one cell of a table takes only the selected text.  Any
-;; other selection takes whole rows of the tables that it touches.
+;; other selection takes whole rows of the tables that it touches.  The region
+;; is highlighted accordingly, and the same text is copied.
 
 (defun claude-reader--selected-cell (beg end)
   "Return the column of the table cell that BEG to END starts and ends in.
@@ -1550,6 +1553,45 @@ rectangle."
   (if (or method (bound-and-true-p rectangle-mark-mode))
       (funcall extract method)
     (claude-reader--selected-text (region-beginning) (region-end))))
+
+(defun claude-reader--highlight-region (highlight beg end window old)
+  "Highlight what the region from BEG to END takes, and return the highlight.
+HIGHLIGHT is the original `redisplay-highlight-region-function', and OLD is
+the highlight that WINDOW has now."
+  (if (or (= beg end) (bound-and-true-p rectangle-mark-mode))
+      (funcall highlight beg end window old)
+    (if-let* ((cell (claude-reader--selected-cell beg end)))
+        (let ((parts (mapcar (lambda (part) (cons (current-buffer) part))
+                             (claude-reader--cell-parts beg end cell))))
+          ;; A new highlight at every redisplay would cause another redisplay.
+          (if (and (eq (car-safe old) 'claude-reader)
+                   (equal parts (mapcar (lambda (ov)
+                                          `(,(overlay-buffer ov) ,(overlay-start ov)
+                                            . ,(overlay-end ov)))
+                                        (cdr old))))
+              old
+            (funcall redisplay-unhighlight-region-function old)
+            (cons 'claude-reader
+                  (mapcar (pcase-lambda (`(,_ ,start . ,stop))
+                            (let ((ov (make-overlay start stop)))
+                              (overlay-put ov 'window window)
+                              (overlay-put ov 'face 'region)
+                              ;; The priority that Emacs gives to the region.
+                              (overlay-put ov 'priority '(nil . 100))
+                              ov))
+                          parts))))
+      (pcase-let ((`(,beg . ,end) (claude-reader--whole-rows beg end)))
+        (funcall highlight beg end window old)))))
+
+(defun claude-reader--unhighlight-region (highlight)
+  "Delete HIGHLIGHT if `claude-reader--highlight-region' made it for a cell."
+  (when (eq (car-safe highlight) 'claude-reader)
+    (mapc #'delete-overlay (cdr highlight))))
+
+;; Add this globally, not only in readers: the window may show another buffer
+;; when Emacs removes the highlight.
+(add-function :before redisplay-unhighlight-region-function
+              #'claude-reader--unhighlight-region)
 
 ;;; Folding
 

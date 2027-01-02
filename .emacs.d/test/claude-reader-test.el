@@ -745,6 +745,49 @@ USAGE is an alist of the tokens."
       (should (equal (claude-reader-test--copy "r1" "x1") "| r1 | x1 |"))
       (should (equal (claude-reader-test--copy "r1" "r2") "| r1 | x1 |…")))))
 
+(ert-deftest claude-reader-test-highlight-table ()
+  "The highlight covers the text that is copied."
+  (claude-reader-test--with-reader
+      ((claude-reader-test--prompt "u1" nil "hi")
+       (claude-reader-test--reply
+        "a1" "u1" (concat "before\n\n| a | b |\n|---|---|\n"
+                          "| x | one two three four five |\n| y | z |\n\nafter")))
+    (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) 20)))
+      (claude-reader--wrap-tables (selected-window)))
+    (let* ((highlight nil)
+           (shown (lambda (from to)
+                    "Select FROM to TO, and return the highlighted and copied texts."
+                    (let ((beg (claude-reader-test--find from)))
+                      (goto-char beg)
+                      (push-mark (save-excursion (search-forward to)) t t)
+                      (setq highlight (funcall redisplay-highlight-region-function
+                                               beg (mark) (selected-window) highlight))
+                      (list (mapcar (lambda (ov)
+                                      (buffer-substring-no-properties
+                                       (overlay-start ov) (overlay-end ov)))
+                                    (if (overlayp highlight) (list highlight)
+                                      (cdr highlight)))
+                            (funcall region-extract-function nil))))))
+      (should (equal (funcall shown "two" "fiv")
+                     '(("two" "three" "four fiv") "two three four fiv")))
+      ;; A space alone does not take the whole row.
+      (should (equal (funcall shown " two" " ") '(nil "")))
+      (should (equal (funcall shown "two" "fiv")
+                     '(("two" "three" "four fiv") "two three four fiv")))
+      ;; Another redisplay does not replace the highlight.
+      (should (eq highlight (funcall redisplay-highlight-region-function
+                                     (point) (mark) (selected-window) highlight)))
+      (pcase-let ((`((,text) ,copied) (funcall shown "x" "two")))
+        (should (string-prefix-p "| x " text))
+        (should (string-search "five" text))
+        (should (equal copied "| x | one two three four five |")))
+      (pcase-let ((`((,text) ,copied) (funcall shown "before" "| a")))
+        (should (string-prefix-p "before\n\n| a " text))
+        (should (equal copied "before\n\n| a | b |\n|---|---|")))
+      (funcall redisplay-unhighlight-region-function highlight)
+      (should-not (seq-some (lambda (ov) (eq (overlay-get ov 'face) 'region))
+                            (overlays-in (point-min) (point-max)))))))
+
 ;;; Folding
 
 (defun claude-reader-test--lines (n)
