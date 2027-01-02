@@ -1409,6 +1409,7 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-hide-quote-marks)
   ((markdown-ts-mode-hook markdown-ts-view-mode-hook) . my/markdown-remove-diff-colors)
   (markdown-ts-view-mode-hook . my/markdown-keep-point-after-clicks)
+  (markdown-ts-view-mode-hook . my/markdown-lay-out-tables)
   :config
   (defvar-keymap my/markdown-outline-override-map
     :doc "`outline-minor-mode-map' without its bindings for clicks in the margins."
@@ -1419,6 +1420,10 @@ ref: URL `https://github.com/AdamNiederer/vue-mode/issues/74#issuecomment-577338
     "Do not fold headings with clicks in the margins."
     (setf (alist-get 'outline-minor-mode minor-mode-overriding-map-alist)
           my/markdown-outline-override-map))
+  (defun my/markdown-lay-out-tables ()
+    "Align the columns of tables, except in claude-reader, which does it itself."
+    (unless (derived-mode-p 'claude-reader-mode)
+      (markdown-table-layout-mode 1)))
   ;; Show list markers in the text color, not in gray. Use fixed-pitch so
   ;; that the space after the marker is not narrow.
   (set-face-attribute 'markdown-ts-list-marker nil :inherit 'fixed-pitch)
