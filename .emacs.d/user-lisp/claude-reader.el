@@ -313,7 +313,7 @@ Return nil when TERMINAL is dead or Claude Code is not running there."
   (when-let* ((file (claude-reader--session-file terminal)))
     (alist-get 'sessionId (claude-reader--read-json file))))
 
-(defun claude-reader--session-terminal (id)
+(defun claude-reader-session-terminal (id)
   "Return the ghostel buffer where the session ID runs, or nil."
   (seq-find (lambda (terminal)
               (equal id (claude-reader-terminal-session-id terminal)))
@@ -1415,11 +1415,11 @@ nothing if the width has not changed."
   (when-let* ((window (get-buffer-window nil t)))
     (claude-reader--wrap-tables window)))
 
-;;; Selecting
+;;; Selecting and quoting
 
 ;; A selection inside one cell of a table takes only the selected text.  Any
 ;; other selection takes whole rows of the tables that it touches.  The region
-;; is highlighted accordingly, and the same text is copied.
+;; is highlighted accordingly, and the same text is copied and quoted.
 
 (defun claude-reader--selected-cell (beg end)
   "Return the column of the table cell that BEG to END starts and ends in.
@@ -1592,6 +1592,16 @@ the highlight that WINDOW has now."
 ;; when Emacs removes the highlight.
 (add-function :before redisplay-unhighlight-region-function
               #'claude-reader--unhighlight-region)
+
+(defun claude-reader-quote (beg end)
+  "Return the selection from BEG to END as a Markdown quote.
+Blank lines around it are left out."
+  (let ((text (string-trim (claude-reader--selected-text beg end)
+                           "\\(?:[ \t]*\n\\)+")))
+    (when (string-blank-p text)
+      (user-error "Nothing to quote"))
+    (mapconcat (lambda (line) (if (string-empty-p line) ">" (concat "> " line)))
+               (split-string text "\n") "\n")))
 
 ;;; Folding
 
@@ -2649,7 +2659,7 @@ does not exist."
 
 (defun claude-reader-open-transcript (transcript directory)
   "Show the session of the file TRANSCRIPT, which ran in DIRECTORY."
-  (let ((terminal (claude-reader--session-terminal (file-name-base transcript))))
+  (let ((terminal (claude-reader-session-terminal (file-name-base transcript))))
     (claude-reader--show
      (cond (terminal (claude-reader--buffer-for terminal))
            ;; Do not use a reader with a live terminal, because such a reader
@@ -2708,7 +2718,7 @@ session, and attach that terminal to this reader if the terminal has none."
   (if (buffer-live-p claude-reader--terminal)
       claude-reader--terminal
     (when-let* ((transcript claude-reader--transcript)
-                (terminal (claude-reader--session-terminal
+                (terminal (claude-reader-session-terminal
                            (file-name-base transcript))))
       (unless (claude-reader-terminal-reader terminal)
         (claude-reader--attach terminal))

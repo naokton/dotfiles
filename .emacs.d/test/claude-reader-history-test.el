@@ -178,7 +178,7 @@ NAME is relative to the projects directory."
             (should-not (eq (car shown) reader))
             ;; The terminal now runs the second one; its reader still shows
             ;; the first.
-            (cl-letf (((symbol-function 'claude-reader--session-terminal)
+            (cl-letf (((symbol-function 'claude-reader-session-terminal)
                        (lambda (_) terminal)))
               (funcall state 'preview (cadr sessions)))
             (should (eq (car shown) reader)))
@@ -503,7 +503,7 @@ NAME is relative to the projects directory."
 (ert-deftest claude-reader-history-test-terminal-of-running-session ()
   "A reader without a terminal finds the one where its session runs."
   (claude-reader-history-test--with-terminal
-    (cl-letf (((symbol-function 'claude-reader--session-terminal)
+    (cl-letf (((symbol-function 'claude-reader-session-terminal)
                (lambda (id) (and (equal id "1") terminal))))
       (should (eq (claude-reader-terminal) terminal))
       (should (eq claude-reader--terminal terminal)))))
@@ -516,7 +516,7 @@ NAME is relative to the projects directory."
         (claude-reader-mode)
         (setq claude-reader--terminal terminal))
       (unwind-protect
-          (cl-letf (((symbol-function 'claude-reader--session-terminal)
+          (cl-letf (((symbol-function 'claude-reader-session-terminal)
                      (lambda (_) terminal)))
             (should (eq (claude-reader-terminal) terminal))
             (should-not claude-reader--terminal)
