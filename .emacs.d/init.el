@@ -780,7 +780,7 @@ Split a window only when no other window exists."
   (defun my/ghostel-claude-compose (&optional quote)
     "Run Claude Code's /compose in this terminal by its key, C-x C-o.
 Add QUOTE, if non-nil, to the end of the draft."
-    ;; Set it to nil too, to drop the quote of a draft that failed to open.
+    ;; Set this even if QUOTE is nil, to clear a quote left from an earlier call.
     (setq my/claude-draft-quote quote)
     (ghostel-send-key "x" "ctrl")
     (ghostel-send-key "o" "ctrl"))
